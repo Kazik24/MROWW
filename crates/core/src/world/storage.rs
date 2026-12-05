@@ -857,28 +857,38 @@ mod heightmap_tests {
     #[test]
     fn client_snapshots_include_pending_changes_and_project_air_height() {
         let mut chunk = Chunk::empty(0, 0);
-        let pos = BlockPos::new(1, 20, 2);
+        let pos = BlockPos::new(1, 511, 2);
         let moving = Block::MovingPiston { moving: Default::default() }.get_id();
-        chunk.set_block(1, 20, 2, moving);
+        chunk.set_block(1, 511, 2, moving);
         chunk.set_block_entity(pos, BlockEntity::MovingPiston(Default::default()));
         let normal = chunk.client_data(false);
         let fast = chunk.client_data(true);
-        assert_eq!(normal.chunk_sections[1].block_count, 1);
-        assert!(normal.chunk_sections[1].block_states.palette.as_ref().unwrap().contains(&(moving as i32)));
-        assert_eq!(fast.chunk_sections[1].block_count, 0);
+        assert_eq!(normal.chunk_sections.len(), 32);
+        assert_eq!(normal.chunk_sections[31].block_count, 1);
+        assert!(
+            normal.chunk_sections[31]
+                .block_states
+                .palette
+                .as_ref()
+                .unwrap()
+                .contains(&(moving as i32))
+        );
+        assert_eq!(fast.chunk_sections[31].block_count, 0);
         assert_eq!(normal.block_entities.len(), 1);
         assert!(fast.block_entities.is_empty());
         let height = |data: &CChunkData| {
             let nbt::Value::LongArray(longs) = data.heightmaps.get("WORLD_SURFACE").unwrap() else {
                 panic!()
             };
-            ((longs[33 / 7] as u64 >> (33 % 7 * 9)) & 511) as u32
+            ((longs[33 / 6] as u64 >> (33 % 6 * 10)) & 1023) as u32
         };
-        assert_eq!(height(&normal), 21);
+        assert_eq!(height(&normal), 512);
         assert_eq!(height(&fast), 0);
-        assert_eq!(chunk.get_block(1, 20, 2), moving);
-        assert!(chunk.sections[1].changed_blocks.is_some());
-        assert_eq!(chunk.multi_blocks().next().unwrap().records[0].block_id, moving);
+        assert_eq!(chunk.get_block(1, 511, 2), moving);
+        assert!(chunk.sections[31].changed_blocks.is_some());
+        let update = chunk.multi_blocks().next().unwrap();
+        assert_eq!(update.chunk_y, 31);
+        assert_eq!(update.records[0].block_id, moving);
     }
     #[test]
     fn heightmap_uses_first_air_above_top_block() {

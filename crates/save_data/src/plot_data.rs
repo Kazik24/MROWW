@@ -2,7 +2,7 @@ mod fixer;
 #[cfg(test)]
 mod tests;
 
-use self::fixer::FixInfo;
+use bincode::Options;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use mchprs_blocks::BlockPos;
 use mchprs_blocks::block_entities::BlockEntity;
@@ -16,8 +16,10 @@ use std::path::Path;
 use std::{fmt, io};
 use thiserror::Error;
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const MC_DATA_VERSION: u32 = 4325;
+pub const PLOT_SECTIONS: usize = 32;
+pub const LEGACY_PLOT_SECTIONS: usize = 16;
 
 #[derive(Error, Debug)]
 pub enum PlotLoadError {
@@ -25,6 +27,9 @@ pub enum PlotLoadError {
     InvalidLegacyId(String),
     #[error("plot data deserialization error")]
     Deserialize(#[from] bincode::Error),
+
+    #[error("plot contains {actual} chunks, expected {expected}")]
+    WrongChunkCount { actual: usize, expected: usize },
 
     #[error("invalid plot data header")]
     InvalidHeader,
@@ -237,35 +242,81 @@ impl<const NUM_CHUNK_SECTIONS: usize> PlotData<NUM_CHUNK_SECTIONS> {
         }
         Ok(())
     }
-    pub fn load_from_file(path: impl AsRef<Path>, save_if_plot_fixed: bool) -> Result<PlotData<NUM_CHUNK_SECTIONS>, PlotLoadError> {
-        let mut file = File::open(&path)?;
+}
 
+impl From<PlotData<LEGACY_PLOT_SECTIONS>> for PlotData<PLOT_SECTIONS> {
+    fn from(old: PlotData<LEGACY_PLOT_SECTIONS>) -> Self {
+        Self {
+            chunk_data: old
+                .chunk_data
+                .into_iter()
+                .map(|chunk| {
+                    let mut sections = chunk.sections.into_iter();
+                    ChunkData {
+                        sections: std::array::from_fn(|_| sections.next().flatten()),
+                        block_entities: chunk.block_entities,
+                    }
+                })
+                .collect(),
+            tps: old.tps,
+            world_send_rate: old.world_send_rate,
+            pending_ticks: old.pending_ticks,
+            piston_state: old.piston_state,
+            piston_animation: old.piston_animation,
+        }
+    }
+}
+
+impl PlotData<PLOT_SECTIONS> {
+    pub fn load_from_file(path: impl AsRef<Path>, save_if_plot_fixed: bool) -> Result<Self, PlotLoadError> {
+        Self::load_with_chunk_count(path, save_if_plot_fixed, None)
+    }
+
+    pub fn load_with_chunk_count(path: impl AsRef<Path>, save_if_plot_fixed: bool, expected_chunks: Option<usize>) -> Result<Self, PlotLoadError> {
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
         let mut magic = [0; 8];
         file.read_exact(&mut magic)?;
         if &magic != PLOT_MAGIC {
-            drop(file);
-            return fixer::try_fix(path, FixInfo::InvalidHeader, save_if_plot_fixed)?.ok_or(PlotLoadError::InvalidHeader);
+            return Err(PlotLoadError::InvalidHeader);
         }
-
         let version = file.read_u32::<LittleEndian>()?;
-        if version < VERSION {
-            drop(file);
-            return fixer::try_fix(path, FixInfo::OldVersion { version }, save_if_plot_fixed)?.ok_or(PlotLoadError::ConversionFailed(version));
-        }
         if version > VERSION {
             return Err(PlotLoadError::TooNew(version));
         }
-
-        let data_version = file.read_u32::<LittleEndian>()?;
-        if data_version != MC_DATA_VERSION {
-            return Err(PlotLoadError::InvalidLegacyId(format!(
-                "unsupported Minecraft data version {data_version}; expected {MC_DATA_VERSION}"
-            )));
+        if version >= 3 {
+            let data_version = file.read_u32::<LittleEndian>()?;
+            if data_version != MC_DATA_VERSION {
+                return Err(PlotLoadError::InvalidLegacyId(format!(
+                    "unsupported Minecraft data version {data_version}; expected {MC_DATA_VERSION}"
+                )));
+            }
         }
         let mut buf = Vec::new();
         file.read_to_end(&mut buf)?;
-        let data: Self = bincode::deserialize(&buf)?;
-        data.validate()?;
+        drop(file);
+        let data = if version < VERSION {
+            fixer::decode(version, &buf)?
+        } else {
+            let data: Self = bincode::DefaultOptions::new()
+                .with_fixint_encoding()
+                .reject_trailing_bytes()
+                .deserialize(&buf)?;
+            data.validate()?;
+            data
+        };
+        if let Some(expected) = expected_chunks
+            && data.chunk_data.len() != expected
+        {
+            return Err(PlotLoadError::WrongChunkCount {
+                actual: data.chunk_data.len(),
+                expected,
+            });
+        }
+        if version < VERSION && save_if_plot_fixed {
+            crate::atomic::backup(path)?;
+            data.save_to_file(path)?;
+        }
         Ok(data)
     }
 

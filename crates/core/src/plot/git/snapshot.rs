@@ -4,18 +4,18 @@ use anyhow::{Result, bail, ensure};
 use bincode::Options;
 use mchprs_blocks::BlockPos;
 use mchprs_blocks::block_entities::BlockEntity;
-use mchprs_save_data::plot_data::{ChunkSectionData, MC_DATA_VERSION, PlotData};
+use mchprs_save_data::plot_data::{ChunkSectionData, LEGACY_PLOT_SECTIONS, MC_DATA_VERSION, PlotData};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Snapshot {
+pub(super) struct Snapshot<const N: usize = PLOT_SECTIONS> {
     pub version: u32,
     pub data_version: u32,
     pub plot: (i32, i32),
-    pub data: PlotData<PLOT_SECTIONS>,
+    pub data: PlotData<N>,
 }
 
 pub(super) struct Fingerprints {
@@ -94,7 +94,7 @@ fn typed_nbt(value: &nbt::Value) -> Value {
 impl Snapshot {
     pub fn validate(&self, plot: (i32, i32)) -> Result<()> {
         ensure!(
-            self.version == 1 && self.data_version == MC_DATA_VERSION,
+            self.version == 2 && self.data_version == MC_DATA_VERSION,
             messages::GIT_UNSUPPORTED_SNAPSHOT
         );
         ensure!(
@@ -125,17 +125,11 @@ impl Snapshot {
 
     pub fn fingerprints(&self) -> Result<Fingerprints> {
         self.validate(self.plot)?;
-        let mut content = Sha256::new();
-        content.update(self.version.to_le_bytes());
-        content.update(self.data_version.to_le_bytes());
-        content.update(self.plot.0.to_le_bytes());
-        content.update(self.plot.1.to_le_bytes());
         let mut sections = Vec::with_capacity(NUM_CHUNKS * PLOT_SECTIONS);
         let empty_digest: [u8; 32] = Sha256::digest([0u8; 4096 * 4]).into();
         for chunk in &self.data.chunk_data {
             for sy in 0..PLOT_SECTIONS {
                 if chunk.sections[sy].is_none() && !chunk.block_entities.keys().any(|p| p.y / 16 == sy as i32) {
-                    content.update(empty_digest);
                     sections.push(empty_digest);
                     continue;
                 }
@@ -154,8 +148,22 @@ impl Snapshot {
                     hash.update(data);
                 }
                 let digest: [u8; 32] = hash.finalize().into();
-                content.update(digest);
                 sections.push(digest);
+            }
+        }
+        // Keep existing object IDs when the added sections are semantically empty.
+        let legacy = sections
+            .chunks_exact(PLOT_SECTIONS)
+            .all(|chunk| chunk[LEGACY_PLOT_SECTIONS..].iter().all(|digest| *digest == empty_digest));
+        let mut content = Sha256::new();
+        content.update(if legacy { 1u32 } else { self.version }.to_le_bytes());
+        content.update(self.data_version.to_le_bytes());
+        content.update(self.plot.0.to_le_bytes());
+        content.update(self.plot.1.to_le_bytes());
+        let count = if legacy { LEGACY_PLOT_SECTIONS } else { PLOT_SECTIONS };
+        for chunk in sections.chunks_exact(PLOT_SECTIONS) {
+            for digest in &chunk[..count] {
+                content.update(digest);
             }
         }
         let content = hex(content.finalize());
@@ -197,11 +205,23 @@ impl Snapshot {
             u64::from_le_bytes(chunks.try_into()?) == NUM_CHUNKS as u64,
             messages::GIT_SNAPSHOT_PLOT_MISMATCH
         );
-        let snapshot: Self = bincode::DefaultOptions::new()
+        let decoder = bincode::DefaultOptions::new()
             .with_fixint_encoding()
             .with_limit(size as u64)
-            .reject_trailing_bytes()
-            .deserialize(&data)?;
+            .reject_trailing_bytes();
+        let snapshot: Self = match u32::from_le_bytes(data[..4].try_into()?) {
+            1 => {
+                let old: Snapshot<LEGACY_PLOT_SECTIONS> = decoder.deserialize(&data)?;
+                Self {
+                    version: 2,
+                    data_version: old.data_version,
+                    plot: old.plot,
+                    data: old.data.into(),
+                }
+            }
+            2 => decoder.deserialize(&data)?,
+            _ => bail!(messages::GIT_UNSUPPORTED_SNAPSHOT),
+        };
         snapshot.validate(plot)?;
         Ok(snapshot)
     }

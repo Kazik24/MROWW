@@ -38,7 +38,7 @@ fn angles_truncate_to_byte_steps_and_wrap_at_a_full_turn() {
 
 #[test]
 fn chunk_packets_use_fixed_daylight_without_block_lighting() {
-    for sections in [0, 16] {
+    for sections in [0, 16, 32] {
         let packet = CChunkData {
             chunk_x: -2,
             chunk_z: 3,

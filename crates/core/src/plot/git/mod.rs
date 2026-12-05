@@ -297,7 +297,7 @@ impl Plot {
         ensure!(estimate < limits().snapshot, messages::GIT_SNAPSHOT_SIZE_LIMIT);
         let reservation = Reservation::snapshot(estimate)?;
         let snapshot = Snapshot {
-            version: 1,
+            version: 2,
             data_version: mchprs_save_data::plot_data::MC_DATA_VERSION,
             plot: (self.world.x, self.world.z),
             data: PlotData {

@@ -110,7 +110,7 @@ registries = {
     }
     for name, entries in load("registry_data").items()
 }
-# Preserve the baseline geometry and bright redstone-building environment.
+# Plots use a positive-only build range and fixed daylight.
 dimension = next(
     e["value"]
     for e in registries["minecraft:dimension_type"]["entries"]
@@ -119,8 +119,8 @@ dimension = next(
 dimension["value"].update(
     {
         "min_y": {"type": "int", "value": 0},
-        "height": {"type": "int", "value": 256},
-        "logical_height": {"type": "int", "value": 256},
+        "height": {"type": "int", "value": 512},
+        "logical_height": {"type": "int", "value": 512},
         "ambient_light": {"type": "float", "value": 1.0},
         "fixed_time": {"type": "long", "value": 6000},
     }

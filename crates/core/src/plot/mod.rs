@@ -106,8 +106,8 @@ fn publication_clock(previous: Instant, now: Instant, interval: Duration) -> Ins
     now - Duration::from_nanos(residual as u64)
 }
 
-pub use self::data::empty_plot;
 use self::data::sleep_time_for_tps;
+pub use self::data::{empty_plot, upgrade_plot_heights};
 use self::scoreboard::Scoreboard;
 pub use world::PlotWorld;
 
@@ -120,8 +120,7 @@ pub const PLOT_WIDTH: i32 = 2i32.pow(PLOT_SCALE);
 pub const PLOT_BLOCK_WIDTH: i32 = PLOT_WIDTH * 16;
 pub const NUM_CHUNKS: usize = PLOT_WIDTH.pow(2) as usize;
 
-/// The height of the world in sections (Default: 16, Max: 127)
-pub const PLOT_SECTIONS: usize = 16;
+pub use mchprs_save_data::plot_data::PLOT_SECTIONS;
 /// The plot height in blocks
 pub const PLOT_BLOCK_HEIGHT: i32 = PLOT_SECTIONS as i32 * 16;
 

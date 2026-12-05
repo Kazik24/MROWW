@@ -8,7 +8,7 @@ By Kazik24 and Lord225.
 
 ---
 
-A creative redstone server for Minecraft Java 1.21.5. Each 512x512 plot runs on its own thread. There is a physical redstone/piston interpreter and a rewritten Redpilator with an optional LLVM backend, plus tools for building and debugging circuits.
+A creative redstone server for Minecraft Java 1.21.5. Each 512×512 plot runs on its own thread and supports building from Y=0 through Y=511. There is a physical redstone/piston interpreter and a rewritten Redpilator with an optional LLVM backend, plus tools for building and debugging circuits.
 
 This is for computational redstone. It implements a subset of Minecraft mechanics.
 
@@ -22,6 +22,8 @@ cargo build --release --locked
 ```
 
 On Windows, run `target/release/mroww.exe`. Minecraft registry data is included.
+
+Existing 512×512 plots keep all world coordinates when upgrading to the 512-block height. The server backs up each legacy plot file beside the original before upgrading it on load. To convert and verify every plot and the template at once, stop the server and run `mroww --upgrade-plot-height world/plots`. Repeating the command verifies files already upgraded.
 
 Settings are in `Config.toml`. The checked-in config is for our proxy setup. For standalone use, remove `[velocity]`, set `redbox = false` and `native_chat = true`. `MCHPRS_CONFIG` selects another config file. Missing settings get their defaults automatically.
 

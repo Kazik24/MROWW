@@ -1,5 +1,5 @@
 //! Shared isolated native-interpreter world used by private compilers.
-use crate::plot::{PLOT_BLOCK_HEIGHT, PLOT_BLOCK_WIDTH, PLOT_WIDTH, PlotWorld};
+use crate::plot::{PLOT_BLOCK_HEIGHT, PLOT_BLOCK_WIDTH, PLOT_SECTIONS, PLOT_WIDTH, PlotWorld};
 use crate::world::scheduler::{ScheduledBlockTick, TickScheduler};
 use crate::world::{World, storage::Chunk};
 use mchprs_blocks::{BlockPos, blocks::Block};
@@ -257,6 +257,28 @@ impl ScratchWorld {
     pub(crate) fn world(&self) -> &PlotWorld {
         &self.world
     }
+
+    /// Skip empty sections without changing the compiler's Y/Z/X discovery order.
+    pub(super) fn occupied_layers(&self) -> impl Iterator<Item = i32> + Clone {
+        let (min, max) = self.bounds;
+        let mut occupied = [false; PLOT_SECTIONS];
+        for x in (min.x >> 4)..=(max.x >> 4) {
+            for z in (min.z >> 4)..=(max.z >> 4) {
+                let chunk = self.world.get_chunk(x, z).expect("scratch capture requires loaded chunks");
+                for (used, section) in occupied.iter_mut().zip(&chunk.sections) {
+                    *used |= section.block_count() != 0;
+                }
+                // The component scan also validates entities attached to air.
+                for pos in chunk.block_entities.keys() {
+                    if let Some(used) = occupied.get_mut(pos.y as usize / 16) {
+                        *used = true;
+                    }
+                }
+            }
+        }
+        (min.y..=max.y).filter(move |&y| occupied[y as usize / 16])
+    }
+
     pub(crate) fn world_mut(&mut self) -> &mut PlotWorld {
         &mut self.world
     }

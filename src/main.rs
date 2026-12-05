@@ -9,6 +9,21 @@ use tracing_subscriber::fmt::writer::MakeWriterExt;
 mod logging;
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--upgrade-plot-height")) {
+        let (Some(plots), None) = (args.next(), args.next()) else {
+            eprintln!("Usage: mroww --upgrade-plot-height <stopped-world-plots-directory>");
+            std::process::exit(2);
+        };
+        match mchprs_core::plot::upgrade_plot_heights(Path::new(&plots)) {
+            Ok(count) => println!("Verified {count} plot files at 512 blocks tall."),
+            Err(error) => {
+                eprintln!("Height upgrade failed: {error:#}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if std::env::args().skip(1).any(|arg| arg == "--version" || arg == "-v") {
         println!("{}", mchprs_core::server::version_string());
         return;

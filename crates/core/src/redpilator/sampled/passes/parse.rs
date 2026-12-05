@@ -56,10 +56,10 @@ pub(in super::super) fn run(context: &Context<'_, impl World>, phases: &mut Comp
     let error = |pos, reason| ScratchError { position: Some(pos), reason };
     let width = (i64::from(bounds.1.x) - i64::from(bounds.0.x) + 1).max(0) as usize;
     let depth = (i64::from(bounds.1.z) - i64::from(bounds.0.z) + 1).max(0) as usize;
-    let height = (i64::from(bounds.1.y) - i64::from(bounds.0.y) + 1).max(0) as usize;
+    let layers = scratch.occupied_layers();
     let layer_size = width.saturating_mul(depth);
-    let total_blocks = layer_size.saturating_mul(height);
-    for y in bounds.0.y..=bounds.1.y {
+    let total_blocks = layer_size.saturating_mul(layers.clone().count());
+    for (layer, y) in layers.enumerate() {
         check_cancelled(monitor)?;
         for z in bounds.0.z..=bounds.1.z {
             for x in bounds.0.x..=bounds.1.x {
@@ -113,11 +113,7 @@ pub(in super::super) fn run(context: &Context<'_, impl World>, phases: &mut Comp
             }
         }
         if let Some(monitor) = monitor {
-            monitor.set_progress(
-                layer_size.saturating_mul((i64::from(y) - i64::from(bounds.0.y) + 1) as usize),
-                total_blocks,
-                "blocks scanned",
-            );
+            monitor.set_progress(layer_size.saturating_mul(layer + 1), total_blocks, "blocks scanned");
         }
     }
 

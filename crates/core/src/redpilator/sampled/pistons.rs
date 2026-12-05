@@ -60,7 +60,7 @@ pub(super) fn discover_piston_actors_monitored(
     let world = scratch.world();
     let error = |pos, reason| ScratchError { position: Some(pos), reason };
     let mut actors = Vec::new();
-    for y in bounds.0.y..=bounds.1.y {
+    for y in scratch.occupied_layers() {
         if monitor.is_some_and(TaskMonitor::cancelled) {
             return Err(ScratchError {
                 position: None,

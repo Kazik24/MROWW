@@ -794,7 +794,7 @@ impl World for PlotWorld {
             return None;
         }
         let chunk = self.get_chunk_index_for_block(pos.x, pos.z)? as u32;
-        let section = (chunk << 4) | (pos.y as u32 >> 4);
+        let section = chunk * super::PLOT_SECTIONS as u32 + (pos.y as u32 >> 4);
         Some((section << 12) | ((pos.y as u32 & 15) << 8) | ((pos.z as u32 & 15) << 4) | (pos.x as u32 & 15))
     }
 
@@ -818,11 +818,11 @@ impl World for PlotWorld {
             return self.get_block_raw(location.pos);
         };
         let section = (cell >> 12) as usize;
+        let chunk = section / super::PLOT_SECTIONS;
         if self.scratch.source_probe_active() {
-            self.scratch
-                .record_source_probe_chunk(((section >> 4) < self.chunks.len()).then_some(section >> 4));
+            self.scratch.record_source_probe_chunk((chunk < self.chunks.len()).then_some(chunk));
         }
-        self.chunks[section >> 4].sections[section & 15].get_block_by_index((cell & 4095) as usize)
+        self.chunks[chunk].sections[section % super::PLOT_SECTIONS].get_block_by_index((cell & 4095) as usize)
     }
 
     fn instant_piston_cache(&self) -> Option<&crate::world::InstantPistonCache> {

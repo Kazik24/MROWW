@@ -1251,7 +1251,7 @@ mod security_tests {
         for args in [
             vec!["30000001", "62", "1022", "--tp"],
             vec!["824", "-1", "1022", "--tp"],
-            vec!["824", "256", "1022", "--tp"],
+            vec!["824", "512", "1022", "--tp"],
         ] {
             assert!(!plot.handle_command(0, "/hl", args));
             assert_eq!(plot.players[0].pos, before);

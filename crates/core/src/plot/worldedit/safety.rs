@@ -245,7 +245,7 @@ mod tests {
         assert!(fitting_position(&world, &cb, BlockPos::zero()).is_none());
         let help = paste_placement_help(&world, &cb, BlockPos::zero());
         assert!(help.get("extra").is_none());
-        assert!(help["text"].as_str().unwrap().contains("508 × 256 × 508"));
+        assert!(help["text"].as_str().unwrap().contains("508 × 512 × 508"));
     }
 
     #[test]

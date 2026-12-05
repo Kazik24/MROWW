@@ -65,7 +65,7 @@ fn test_limits() -> Limits {
 
 fn empty() -> Snapshot {
     Snapshot {
-        version: 1,
+        version: 2,
         data_version: mchprs_save_data::plot_data::MC_DATA_VERSION,
         plot: (-1, 2),
         data: PlotData {
@@ -112,6 +112,48 @@ fn command_entity(command: &str) -> BlockEntity {
         command: command.into(),
         ..Default::default()
     }))
+}
+
+#[test]
+fn legacy_snapshot_keeps_its_object_id_until_the_added_layers_are_used() {
+    let mut current = empty();
+    let old_data = PlotData::<16> {
+        chunk_data: vec![
+            ChunkData {
+                sections: Default::default(),
+                block_entities: Default::default()
+            };
+            super::super::NUM_CHUNKS
+        ],
+        tps: current.data.tps,
+        world_send_rate: current.data.world_send_rate,
+        pending_ticks: vec![],
+        piston_state: Default::default(),
+        piston_animation: Default::default(),
+    };
+    let old = Snapshot {
+        version: 1,
+        data_version: current.data_version,
+        plot: current.plot,
+        data: old_data,
+    };
+    let bytes = lz4_flex::compress_prepend_size(&bincode::serialize(&old).unwrap());
+    let loaded = Snapshot::decode(&bytes, old.plot, test_limits().snapshot).unwrap();
+    let mut legacy_hash = Sha256::new();
+    for field in [1u32, old.data_version, old.plot.0 as u32, old.plot.1 as u32] {
+        legacy_hash.update(field.to_le_bytes());
+    }
+    let air_section = Sha256::digest([0; 4096 * 4]);
+    for _ in 0..super::super::NUM_CHUNKS * 16 {
+        legacy_hash.update(air_section);
+    }
+    assert_eq!(loaded.fingerprints().unwrap().content, format!("{:x}", legacy_hash.finalize()));
+    assert_eq!(loaded.fingerprints().unwrap().full, current.fingerprints().unwrap().full);
+    set(&mut current, 3, 511, 5, Block::Glass, None);
+    let encoded = current.encode(test_limits().snapshot).unwrap();
+    let restored = Snapshot::decode(&encoded, old.plot, test_limits().snapshot).unwrap();
+    assert_eq!(restored.block(pos(3, 511, 5)), Block::Glass.get_id());
+    assert_ne!(loaded.fingerprints().unwrap().full, restored.fingerprints().unwrap().full);
 }
 
 #[test]

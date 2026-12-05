@@ -79,6 +79,19 @@ fn sample(world: &PlotWorld) -> (Vec<Block>, serde_json::Value, Vec<TickEntry>) 
 }
 
 #[test]
+fn inventory_scans_occupied_layers_and_entities_at_the_ceiling() {
+    let mut world = fixture();
+    world.set_block(BlockPos::new(40, 260, 40), Block::Stone {});
+    world.set_block_entity(
+        BlockPos::new(40, 511, 40),
+        mchprs_blocks::block_entities::BlockEntity::Sign(Default::default()),
+    );
+    let bounds = (BlockPos::new(38, 250, 38), BlockPos::new(44, 511, 42));
+    let scratch = ScratchWorld::from_world(&world, bounds, entry(&world)).unwrap();
+    assert!(scratch.occupied_layers().eq((256..272).chain(496..512)));
+}
+
+#[test]
 fn scratch_copy_runs_interpreter_passively_and_is_independent() {
     let host = fixture();
     let host_before = sample(&host);

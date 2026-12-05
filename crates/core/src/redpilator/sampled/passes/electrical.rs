@@ -267,7 +267,7 @@ pub(in super::super) fn run<'a>(
         }
     }
 
-    for y in bounds.0.y..=bounds.1.y {
+    for y in scratch.occupied_layers() {
         for z in bounds.0.z..=bounds.1.z {
             for x in bounds.0.x..=bounds.1.x {
                 let pos = BlockPos::new(x, y, z);

@@ -260,7 +260,7 @@ catalog! {
         HELP_WORLD_EDIT = "WorldEdit\nThis server supports a subset of WorldEdit. Type // and use tab completion to see available commands.\n//desel or /desel clears your selection.";
         WE_HELP_INVALIDATE_CACHES = "Clears interpreter caches for the current plot";
         INTERPRETER_CACHES_INVALIDATED = "Interpreter caches cleared for this plot.";
-        UPDATE_SELECTION_OUTSIDE_HEIGHT = "Selection Y coordinates must be between 0 and 255.";
+        UPDATE_SELECTION_OUTSIDE_HEIGHT = "Selection Y coordinates must be between 0 and 511.";
         SEARCH_NEXT_PAGE = "[Next]";
         SEARCH_PREVIOUS_PAGE = "[Previous] ";
         SEARCH_RESULT_LIMIT = " (result limit reached)";

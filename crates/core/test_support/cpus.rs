@@ -5,7 +5,7 @@ use mchprs_blocks::{
 };
 use mchprs_core::{
     plot::{
-        PLOT_BLOCK_WIDTH, PLOT_WIDTH, PlotWorld,
+        PLOT_BLOCK_HEIGHT, PLOT_BLOCK_WIDTH, PLOT_WIDTH, PlotWorld,
         worldedit::{load_schematic, paste_clipboard},
     },
     redpilator::{Compiler, CompilerOptions, TaskMonitor},
@@ -179,6 +179,11 @@ pub fn checkpoint(world: &PlotWorld, tick: u32, chat: &[(u32, String)]) -> Check
         blocks.update(chunk.x.to_le_bytes());
         blocks.update(chunk.z.to_le_bytes());
         for (section_y, section) in chunk.sections.iter().enumerate() {
+            // Schema 1 fingerprints cover the original 256 layers.
+            if section_y >= 16 {
+                assert_eq!(section.block_count(), 0);
+                continue;
+            }
             blocks.update(section.block_count().to_le_bytes());
             if section.block_count() == 0 {
                 continue;
@@ -534,7 +539,7 @@ fn load_at(name: &str, origin: BlockPos) -> PlotWorld {
     assert!(
         clip.size_x as i32 + origin.x <= PLOT_BLOCK_WIDTH
             && clip.size_z as i32 + origin.z <= PLOT_BLOCK_WIDTH
-            && clip.size_y as i32 + origin.y <= 256
+            && clip.size_y as i32 + origin.y <= PLOT_BLOCK_HEIGHT
     );
     let chunks = (0..PLOT_WIDTH).flat_map(|x| (0..PLOT_WIDTH).map(move |z| Chunk::empty(x, z))).collect();
     let mut world = PlotWorld::from_chunks(0, 0, chunks, Default::default());

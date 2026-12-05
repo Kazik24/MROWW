@@ -76,7 +76,25 @@ fn persistent_wire_addresses_observe_block_changes_and_plot_boundaries() {
     let edge = w.wire_neighborhood(BlockPos::new(0, 0, 0)).unwrap();
     assert!(edge.iter().any(|n| n.cell.is_none()));
     let last = PLOT_BLOCK_WIDTH - 1;
-    assert_eq!(w.wire_location(BlockPos::new(last, 255, last)), Some((NUM_CHUNKS as u32 * 16 * 4096) - 1));
+    assert_eq!(
+        w.wire_location(BlockPos::new(last, 511, last)),
+        Some((NUM_CHUNKS * PLOT_SECTIONS * 4096 - 1) as u32)
+    );
+    for (x, y, z) in [(0, 0, 16), (0, 256, 0), (0, 511, 0)] {
+        let pos = BlockPos::new(x, y, z);
+        assert_eq!(w.get_block(pos), Block::Air);
+        w.set_block(pos, Block::Stone {});
+        let neighbor = crate::world::WireNeighbor {
+            pos,
+            cell: w.wire_location(pos),
+        };
+        assert_eq!(w.get_wire_block_raw(neighbor), Block::Stone {}.get_id());
+    }
+    for y in [-1, 512] {
+        let pos = BlockPos::new(0, y, 0);
+        assert_eq!(w.wire_location(pos), None);
+        assert!(!w.set_block(pos, Block::Stone {}));
+    }
 
     let chunks = (0..PLOT_WIDTH)
         .flat_map(|x| (0..PLOT_WIDTH).map(move |z| Chunk::empty(x + PLOT_WIDTH, z - PLOT_WIDTH)))

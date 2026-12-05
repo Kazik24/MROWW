@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[test]
-fn format_four_migration_preserves_original_and_command_blocks_save_in_five() {
+fn format_four_migration_preserves_original_and_high_command_blocks_round_trip() {
     use mchprs_blocks::block_entities::CommandBlockEntity;
     let temp = Temp::new();
     let path = temp.0.join("plot");
-    let mut data = PlotData::<1> {
+    let old_data = PlotData::<LEGACY_PLOT_SECTIONS> {
         tps: Tps::Limited(20),
         world_send_rate: WorldSendRate(60),
         chunk_data: vec![ChunkData {
-            sections: [None],
+            sections: Default::default(),
             block_entities: Default::default(),
         }],
         pending_ticks: vec![],
@@ -27,26 +27,33 @@ fn format_four_migration_preserves_original_and_command_blocks_save_in_five() {
     let mut old = PLOT_MAGIC.to_vec();
     old.extend_from_slice(&4u32.to_le_bytes());
     old.extend_from_slice(&MC_DATA_VERSION.to_le_bytes());
-    old.extend_from_slice(&bincode::serialize(&(data.tps, data.world_send_rate, &data.chunk_data, &data.pending_ticks, &data.piston_state)).unwrap());
-    fs::write(&path, &old).unwrap();
-    assert_eq!(
-        PlotData::<1>::load_from_file(&path, true).unwrap().piston_animation,
-        PistonAnimation::Auto
+    old.extend_from_slice(
+        &bincode::serialize(&(
+            old_data.tps,
+            old_data.world_send_rate,
+            &old_data.chunk_data,
+            &old_data.pending_ticks,
+            &old_data.piston_state,
+        ))
+        .unwrap(),
     );
+    fs::write(&path, &old).unwrap();
+    assert_eq!(PlotData::load_from_file(&path, true).unwrap().piston_animation, PistonAnimation::Auto);
     assert_eq!(fs::read(temp.0.join("plot.bak")).unwrap(), old);
+    let mut data = PlotData::from(old_data);
     data.chunk_data[0].block_entities.insert(
-        BlockPos::new(1, 2, 3),
+        BlockPos::new(1, 511, 3),
         BlockEntity::CommandBlock(Box::new(CommandBlockEntity {
             command: "say saved".into(),
             ..Default::default()
         })),
     );
     data.save_to_file(&path).unwrap();
-    assert_eq!(u32::from_le_bytes(fs::read(&path).unwrap()[8..12].try_into().unwrap()), 5);
-    let loaded = PlotData::<1>::load_from_file(&path, false).unwrap();
+    assert_eq!(u32::from_le_bytes(fs::read(&path).unwrap()[8..12].try_into().unwrap()), VERSION);
+    let loaded = PlotData::load_from_file(&path, false).unwrap();
     assert_eq!(loaded.piston_animation, PistonAnimation::Off);
     assert!(
-        matches!(loaded.chunk_data[0].block_entities.get(&BlockPos::new(1,2,3)), Some(BlockEntity::CommandBlock(entity)) if entity.command == "say saved")
+        matches!(loaded.chunk_data[0].block_entities.get(&BlockPos::new(1,511,3)), Some(BlockEntity::CommandBlock(entity)) if entity.command == "say saved")
     );
 }
 struct Temp(std::path::PathBuf);
@@ -66,6 +73,12 @@ impl Drop for Temp {
         fs::remove_dir_all(&self.0).unwrap();
     }
 }
+fn legacy_sections(first: ChunkSectionData) -> [Option<ChunkSectionData>; LEGACY_PLOT_SECTIONS] {
+    let mut sections: [_; LEGACY_PLOT_SECTIONS] = Default::default();
+    sections[0] = Some(first);
+    sections
+}
+
 fn old_bytes(state: u32, direct: bool) -> Vec<u8> {
     let bits = if direct { 14 } else { 4 };
     let per = 64 / bits;
@@ -91,18 +104,18 @@ fn old_bytes(state: u32, direct: bool) -> Vec<u8> {
             rows: ["A".into(), "B".into(), "C".into(), "D".into()],
         })),
     );
-    let plot = legacy::Plot::<1> {
+    let plot = legacy::Plot::<LEGACY_PLOT_SECTIONS> {
         tps: Tps::Limited(20),
         world_send_rate: WorldSendRate(30),
         pending_ticks: vec![],
         chunk_data: vec![legacy::Chunk {
-            sections: [Some(ChunkSectionData {
+            sections: legacy_sections(ChunkSectionData {
                 data,
                 palette: vec![state as i32],
                 bits_per_block: bits as i8,
                 entries: 4096,
                 block_count: 4096,
-            })],
+            }),
             block_entities: entities,
         }],
     };
@@ -119,7 +132,7 @@ fn migrates_palette_and_direct_states_with_pistons_signs_and_backup() {
         let original = old_bytes(1483, direct);
         fs::write(&path, &original).unwrap();
         fs::write(temp.0.join("plot.bak"), b"existing backup").unwrap();
-        let converted = PlotData::<1>::load_from_file(&path, true).unwrap();
+        let converted = PlotData::load_from_file(&path, true).unwrap();
         assert_eq!(converted.world_send_rate.0, 30);
         let section = converted.chunk_data[0].sections[0].as_ref().unwrap();
         assert_eq!(section.palette[0], legacy::state(1483).unwrap() as i32);
@@ -143,7 +156,7 @@ fn migrates_palette_and_direct_states_with_pistons_signs_and_backup() {
         let bytes = fs::read(&path).unwrap();
         assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), VERSION);
         assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), MC_DATA_VERSION);
-        PlotData::<1>::load_from_file(&path, true).unwrap();
+        PlotData::load_from_file(&path, true).unwrap();
         converted.save_to_file(&path).unwrap(); // Existing destination replacement on Windows.
     }
 }
@@ -153,7 +166,7 @@ fn failed_migration_preserves_original_and_does_not_create_backup() {
     let path = temp.0.join("plot");
     let bytes = old_bytes(u32::MAX, false);
     fs::write(&path, &bytes).unwrap();
-    assert!(PlotData::<1>::load_from_file(&path, true).is_err());
+    assert!(PlotData::load_from_file(&path, true).is_err());
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
 }
@@ -165,11 +178,11 @@ fn rejects_other_minecraft_versions_and_unsupported_save_formats() {
     bytes.extend_from_slice(&3u32.to_le_bytes());
     bytes.extend_from_slice(&3955u32.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
-    assert!(PlotData::<1>::load_from_file(&path, true).is_err());
+    assert!(PlotData::load_from_file(&path, true).is_err());
     bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
     fs::write(&path, &bytes).unwrap();
     assert!(matches!(
-        PlotData::<1>::load_from_file(&path, true),
+        PlotData::load_from_file(&path, true),
         Err(PlotLoadError::ConversionUnavailable(2))
     ));
     assert_eq!(fs::read(&path).unwrap(), bytes);
@@ -196,17 +209,17 @@ fn format_three_motion(occupied: bool) -> Vec<u8> {
     if occupied {
         put(head.offset(BlockFace::East), Block::GoldBlock {});
     }
-    let plot = Plot::<1> {
+    let plot = Plot::<LEGACY_PLOT_SECTIONS> {
         tps: Tps::Limited(20),
         world_send_rate: WorldSendRate(30),
         chunk_data: vec![ChunkData {
-            sections: [Some(ChunkSectionData {
+            sections: legacy_sections(ChunkSectionData {
                 data,
                 palette: vec![],
                 bits_per_block: 15,
                 block_count: if occupied { 3 } else { 2 },
                 entries: 4096,
-            })],
+            }),
             block_entities: FxHashMap::from_iter([(
                 head,
                 BlockEntity::MovingPiston(MovingPistonEntity {
@@ -238,7 +251,7 @@ fn format_three_motion_migrates_to_destination_entities_and_keeps_backup() {
     let path = temp.0.join("plot");
     let old = format_three_motion(false);
     fs::write(&path, &old).unwrap();
-    let data = PlotData::<1>::load_from_file(&path, true).unwrap();
+    let data = PlotData::load_from_file(&path, true).unwrap();
     assert_eq!(fs::read(temp.0.join("plot.bak")).unwrap(), old);
     let head = BlockPos::new(4, 8, 4);
     assert!(matches!(data.chunk_data[0].block_entities.get(&head), Some(BlockEntity::MovingPiston(e))
@@ -248,7 +261,7 @@ fn format_three_motion_migrates_to_destination_entities_and_keeps_backup() {
         if !e.source && Block::from_id(e.block_state) == Block::Stone {} && e.progress == 127)
     );
     assert_eq!(data.pending_ticks[0].block_type, None);
-    PlotData::<1>::load_from_file(&path, true).unwrap();
+    PlotData::load_from_file(&path, true).unwrap();
 }
 
 #[test]
@@ -257,7 +270,7 @@ fn format_three_occupied_payload_destination_refuses_migration_without_changes()
     let path = temp.0.join("plot");
     let old = format_three_motion(true);
     fs::write(&path, &old).unwrap();
-    assert!(PlotData::<1>::load_from_file(&path, true).is_err());
+    assert!(PlotData::load_from_file(&path, true).is_err());
     assert_eq!(fs::read(&path).unwrap(), old);
     assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
 }

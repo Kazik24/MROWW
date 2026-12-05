@@ -200,8 +200,7 @@ fn disk_snapshots(root: &Path, request: &Request, cache: &mut Cache) -> anyhow::
         }
         if loaded.is_none() && (stamp.is_some() || template_stamp.is_some()) {
             let source = if stamp.is_some() { &path } else { &template };
-            let data = PlotData::<PLOT_SECTIONS>::load_from_file(source, false)?;
-            anyhow::ensure!(data.chunk_data.len() == NUM_CHUNKS, "wrong plot chunk count");
+            let data = PlotData::<PLOT_SECTIONS>::load_with_chunk_count(source, false, Some(NUM_CHUNKS))?;
             loaded = Some(data);
         }
         let mut chunk = if let Some(data) = &loaded {
