@@ -419,6 +419,9 @@ pub(super) fn module_path(program: Option<super::generated::GeneratedProgram>, m
     #[cfg(not(windows))]
     let filename = {
         args.extend(["-fPIC", "-shared", "engine.c", "-o", "engine.pending.so"].map(OsString::from));
+        if directory.join("program.S").is_file() {
+            args.push(OsString::from("program.S"));
+        }
         args.push(OsString::from(format!("--ld-path={}", linker.display())));
         args.extend(["-Wl,-z,defs", "-Wl,-z,relro", "-Wl,-z,now"].map(OsString::from));
         run_tool(&clang, &args, &directory, "compile.log", monitor)?;

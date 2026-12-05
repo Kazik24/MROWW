@@ -6,6 +6,14 @@ use std::{fmt::Write as _, fs, io, path::Path};
 
 const TABLE_CHUNK_WORDS: usize = 16 * 1024;
 
+fn append_binary_symbol(assembly: &mut String, symbol: &str, file: &str) {
+    writeln!(
+        assembly,
+        ".section .rodata\n.balign 8\n.globl {symbol}\n.hidden {symbol}\n.type {symbol},%object\n{symbol}:\n.incbin \"{file}\"\n.size {symbol}, .-{symbol}"
+    )
+    .unwrap();
+}
+
 pub(super) struct GeneratedProgram {
     pub(super) encoded: LlvmProgram,
     pub(super) identity: [u8; 32],
@@ -698,12 +706,25 @@ impl GeneratedProgram {
             blob.len()
         )
         .unwrap();
-        writeln!(
-            header,
-            "static const union {{ uint8_t bytes[{}]; NEStaticProgramData data; }} ne_static_data = {{.bytes = {{\n#embed \"program.bin\"\n}}}};",
-            blob.len()
-        )
-        .unwrap();
+        let mut assembly = String::new();
+        // Large C initializers exhaust Clang's memory before it can build the executor.
+        let assemble_data = cfg!(target_os = "linux") && blob.len() >= 64 * 1024 * 1024;
+        if assemble_data {
+            writeln!(
+                header,
+                "extern const union {{ uint8_t bytes[{}]; NEStaticProgramData data; }} ne_static_data __attribute__((visibility(\"hidden\")));",
+                blob.len()
+            )
+            .unwrap();
+            append_binary_symbol(&mut assembly, "ne_static_data", "program.bin");
+        } else {
+            writeln!(
+                header,
+                "static const union {{ uint8_t bytes[{}]; NEStaticProgramData data; }} ne_static_data = {{.bytes = {{\n#embed \"program.bin\"\n}}}};",
+                blob.len()
+            )
+            .unwrap();
+        }
         writeln!(
             header,
             "static const uint32_t *const ne_static_tables[{AUX_TABLES}] = {{{}}};",
@@ -788,19 +809,39 @@ impl GeneratedProgram {
                 fs::File::create(directory.join(format!("{name}.bin")))
                     .and_then(|file| write_words(file, words))
                     .map_err(|e| e.to_string())?;
-                writeln!(header, "static const union {{ uint8_t bytes[{}]; uint32_t words[{}]; }} ne_data_{name} = {{.bytes = {{\n#embed \"{name}.bin\"\n}}}};\n#define ne_static_{name} ne_data_{name}.words", words.len()*4, words.len()).unwrap();
+                if assemble_data {
+                    writeln!(
+                        header,
+                        "extern const uint32_t ne_static_{name}[{}] __attribute__((visibility(\"hidden\")));",
+                        words.len()
+                    )
+                    .unwrap();
+                    append_binary_symbol(&mut assembly, &format!("ne_static_{name}"), &format!("{name}.bin"));
+                } else {
+                    writeln!(header, "static const union {{ uint8_t bytes[{}]; uint32_t words[{}]; }} ne_data_{name} = {{.bytes = {{\n#embed \"{name}.bin\"\n}}}};\n#define ne_static_{name} ne_data_{name}.words", words.len()*4, words.len()).unwrap();
+                }
             }
         }
         if self.commands.strings.is_empty() {
             header.push_str("static const uint8_t ne_static_command_strings[1] = {0};\n");
         } else {
             fs::write(directory.join("command_strings.bin"), &self.commands.strings).map_err(|e| e.to_string())?;
-            writeln!(
-                header,
-                "static const uint8_t ne_static_command_strings[{}] = {{\n#embed \"command_strings.bin\"\n}};",
-                self.commands.strings.len()
-            )
-            .unwrap();
+            if assemble_data {
+                writeln!(
+                    header,
+                    "extern const uint8_t ne_static_command_strings[{}] __attribute__((visibility(\"hidden\")));",
+                    self.commands.strings.len()
+                )
+                .unwrap();
+                append_binary_symbol(&mut assembly, "ne_static_command_strings", "command_strings.bin");
+            } else {
+                writeln!(
+                    header,
+                    "static const uint8_t ne_static_command_strings[{}] = {{\n#embed \"command_strings.bin\"\n}};",
+                    self.commands.strings.len()
+                )
+                .unwrap();
+            }
         }
         writeln!(
             header,
@@ -810,6 +851,10 @@ impl GeneratedProgram {
             self.notifications.targets.len() / 3
         )
         .unwrap();
+        if assemble_data {
+            assembly.push_str(".section .note.GNU-stack,\"\",%progbits\n");
+            fs::write(directory.join("program.S"), assembly).map_err(|e| e.to_string())?;
+        }
         fs::write(directory.join("program.h"), header).map_err(|e| e.to_string())?;
         if monitor.is_some_and(TaskMonitor::cancelled) {
             return Err("LLVM compilation cancelled".into());

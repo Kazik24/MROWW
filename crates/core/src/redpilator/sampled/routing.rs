@@ -6,6 +6,8 @@ use mchprs_blocks::{BlockPos, blocks::Block};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+const MAX_LOCAL_ROUTING_ROWS: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Axis {
     Token(usize, usize),
@@ -476,7 +478,7 @@ impl WireGraph {
                 })
             })?;
             let rows = rows.fetch_add(node.ports.len(), Ordering::Relaxed) + node.ports.len();
-            if rows > 1_048_576 {
+            if rows > MAX_LOCAL_ROUTING_ROWS {
                 return Err(ScratchError {
                     position: Some(pos),
                     reason: "local routing data exceeds size bound",
@@ -551,7 +553,7 @@ impl WireGraph {
                 Ok(ports)
             })?;
             let rows = rows.fetch_add(table.ports.len(), Ordering::Relaxed) + table.ports.len();
-            if rows > 1_048_576 {
+            if rows > MAX_LOCAL_ROUTING_ROWS {
                 return Err(ScratchError {
                     position: Some(position),
                     reason: "local routing data exceeds size bound",
