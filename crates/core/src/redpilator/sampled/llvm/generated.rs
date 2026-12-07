@@ -1,4 +1,5 @@
 //! Immutable circuit data compiled in the same translation unit as the native runtime.
+mod transitions;
 use super::{AUX_TABLES, COMPONENT_BYTES, LlvmProgram, NativeProgramDescriptor, OP_BYTES, Program, ScratchError, command, command_notifications};
 use crate::redpilator::TaskMonitor;
 use sha2::{Digest, Sha256};
@@ -91,6 +92,19 @@ mod tests {
     }
 
     #[test]
+    fn packed_histograms_bound_all_three_sources_of_input_counts() {
+        let mut comparator = [0; COMPONENT_BYTES];
+        comparator[12] = 9;
+        let ordinary = bytes(&[0, 0, 1 << 8]);
+        let arranged = bytes(&[0; 8]);
+        let side = bytes(&[0, 0]);
+        assert!(packed_histograms_fit(&comparator, &ordinary.repeat(14), &arranged, &side.repeat(15)));
+        assert!(!packed_histograms_fit(&comparator, &ordinary.repeat(15), &arranged, &[]));
+        let side_arranged = bytes(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(!packed_histograms_fit(&comparator, &[], &side_arranged, &side.repeat(15)));
+    }
+
+    #[test]
     fn movement_graph_ranges_keep_original_costs_and_fixed_metadata() {
         let plans = bytes(&[0, 1, 0, 0, 0, 0, 0, 6, u32::MAX, 0]);
         let cases = bytes(&[0, 3, 3, 3]);
@@ -131,6 +145,21 @@ mod tests {
         assert_eq!(&skip[..7], &[255, 255, 255, 255, 255, 255, 254]);
         assert_eq!(&skip[257..], &[3, 2, 1]);
         assert!(movement_notification_skips(&bytes(&[0, 1, 0, 0, 0]), &components).is_empty());
+    }
+
+    #[test]
+    fn shared_graph_sequences_remap_all_callers_preserving_costs_and_order() {
+        let mut flips = [0, 1, 2, 3, 4, 5, 6, 7].repeat(2);
+        let mut cases = [2, (2 << 4) | 9, 0, (2 << 4) | 12];
+        let mut steps = [0; 10];
+        steps[6..].copy_from_slice(&[0, (2 << 4) | 8, 4, 3]);
+        let mut plans = [0; 16];
+        plans[10..14].copy_from_slice(&[2, 2, 1, 1]);
+        share_graph_ranges(&mut flips, &mut cases, &mut steps, &mut plans, 4);
+        assert_eq!(flips, [0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7]);
+        assert_eq!(cases, [0, (2 << 4) | 9, 0, (2 << 4) | 12]);
+        assert_eq!(&steps[6..], &[0, (2 << 4) | 8, 0, 3]);
+        assert_eq!(&plans[10..14], &[0, 2, 2, 1]);
     }
 
     #[test]
@@ -302,6 +331,26 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+// Each physical link can contribute at most once. A four-bit bin holds all 15 contributions
+// even when they have the same strength. Larger circuits keep the full-width histograms.
+fn packed_histograms_fit(components: &[u8], links: &[u8], arranged: &[u8], side_outputs: &[u8]) -> bool {
+    let mut inputs = vec![[0u8; 2]; components.len() / COMPONENT_BYTES];
+    let mut fits = |target: &[u8], side: usize| {
+        let target = u32::from_le_bytes(target[..4].try_into().unwrap()) as usize;
+        let kind = components[target * COMPONENT_BYTES + 12];
+        if kind == 9 || (side == 0 && kind == 5) {
+            inputs[target][side] += 1;
+            return inputs[target][side] <= 15;
+        }
+        true
+    };
+    links.chunks_exact(12).all(|r| r[9] == 0 || fits(&r[4..], 0))
+        && arranged
+            .chunks_exact(32)
+            .all(|r| fits(r, u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize))
+        && side_outputs.chunks_exact(8).all(|r| fits(r, 1))
+}
+
 fn write_words(mut output: impl io::Write, words: &[u32]) -> io::Result<()> {
     let mut buffer = [[0; 4]; TABLE_CHUNK_WORDS];
     for chunk in words.chunks(TABLE_CHUNK_WORDS) {
@@ -402,6 +451,55 @@ fn direct_movement_ranges(plans: &[u8], cases: &[u8], steps: &mut [u32], prefix:
         }
     }
     Some(([direct_cases, direct_plans], bits))
+}
+
+// Direct graph ranges can share storage if every flip, including its order, is identical.
+// The original table remains available to replay a partially completed tick.
+fn share_graph_ranges(flips: &mut Vec<u32>, cases: &mut [u32], steps: &mut [u32], programs: &mut [u32], bits: u32) {
+    let mut compact = Vec::new();
+    let mut offsets = std::collections::HashMap::<&[u32], u32>::new();
+    let mut budget = flips.len().saturating_mul(4);
+    let range = |start: u32, length: u32| &flips[start as usize * 4..][..length as usize * 4];
+    let ranges = cases
+        .chunks_exact(2)
+        .map(|r| (r[0], r[1] >> bits))
+        .chain(steps.chunks_exact(10).flat_map(|r| [(r[6], r[7] >> bits), (r[8], r[9] >> bits)]))
+        .chain(programs.chunks_exact(16).flat_map(|r| [(r[10], r[11]), (r[12], r[13])]));
+    for (start, count) in ranges {
+        if count == 0 {
+            continue;
+        }
+        let sequence = range(start, count);
+        if sequence.len() > budget {
+            return;
+        }
+        budget -= sequence.len();
+        if let std::collections::hash_map::Entry::Vacant(slot) = offsets.entry(sequence) {
+            if sequence.len() > flips.len() - compact.len() {
+                return;
+            }
+            slot.insert((compact.len() / 4) as u32);
+            compact.extend_from_slice(sequence);
+        }
+    }
+    if compact.len() == flips.len() {
+        return;
+    }
+    let index = |start, count| if count == 0 { 0 } else { offsets[range(start, count)] };
+    for r in cases.chunks_exact_mut(2) {
+        r[0] = index(r[0], r[1] >> bits);
+    }
+    for r in steps.chunks_exact_mut(10) {
+        for at in [6, 8] {
+            r[at] = index(r[at], r[at + 1] >> bits);
+        }
+    }
+    for r in programs.chunks_exact_mut(16) {
+        for at in [10, 12] {
+            r[at] = index(r[at], r[at + 1]);
+        }
+    }
+    *flips = compact;
 }
 
 fn movement_dependency_masks(plans: &[u8], steps: &[u8], dependencies: &[u8]) -> Vec<u32> {
@@ -799,6 +897,15 @@ impl GeneratedProgram {
             &blob[offset..offset + count * 4]
         };
         // Keep proven fixed plans beside their rules to avoid a dependent lookup during movement.
+        let components = &blob[p.component_offset as usize..p.source_offset as usize];
+        let links = &blob[p.link_offset as usize..][..p.link_count as usize * 12];
+        if packed_histograms_fit(components, links, section(25), section(1)) {
+            header.push_str("#define NE_STATIC_PACKED_HISTOGRAMS 1\n");
+        }
+        let cell_locations = transitions::unique_cell_locations(section);
+        if !cell_locations.is_empty() {
+            header.push_str("#define NE_STATIC_UNIQUE_CELLS 1\n");
+        }
         let mut movement_steps = inline_movement_cases(section(20), section(21));
         let movement_masks = if self.lazy_wire_power {
             movement_dependency_masks(section(19), section(23), section(24))
@@ -828,8 +935,9 @@ impl GeneratedProgram {
         let mut direct_cases = Vec::new();
         let mut direct_programs = Vec::new();
         if !graph[1].is_empty()
-            && let Some(([cases, plans], bits)) = direct_movement_ranges(section(19), section(21), &mut movement_steps, &graph[3])
+            && let Some(([mut cases, mut plans], bits)) = direct_movement_ranges(section(19), section(21), &mut movement_steps, &graph[3])
         {
+            share_graph_ranges(&mut graph[2], &mut cases, &mut movement_steps, &mut plans, bits);
             direct_cases = cases;
             direct_programs = plans;
             graph[3].clear();
@@ -854,6 +962,29 @@ impl GeneratedProgram {
         if !self.route_cache.is_empty() {
             header.push_str("#define NE_STATIC_ROUTE_CACHE 1\n");
         }
+        let deltas = if self.lazy_wire_power {
+            transitions::route_deltas(
+                section,
+                &self.route_cache,
+                &blob[p.component_offset as usize..p.source_offset as usize],
+                monitor,
+            )?
+        } else {
+            Default::default()
+        };
+        if !deltas.tokens.is_empty() {
+            header.push_str("#define NE_STATIC_ROUTE_DELTAS 1\n");
+        }
+        // Direct movement ranges exist only for the lazy wire graph.
+        let [piston_plans, piston_actions] = transitions::piston_notifications(
+            section,
+            &direct_programs,
+            &blob[p.component_offset as usize..p.source_offset as usize],
+            monitor,
+        )?;
+        if !piston_plans.is_empty() {
+            header.push_str("#define NE_STATIC_PISTON_NOTIFICATIONS 1\n");
+        }
         for (name, words) in [
             ("graph_rows", &graph[0]),
             ("graph_values", &graph[1]),
@@ -863,6 +994,14 @@ impl GeneratedProgram {
             ("movement_masks", &movement_masks),
             ("movement_skips", &movement_skips),
             ("route_cache", &self.route_cache),
+            ("delta_tokens", &deltas.tokens),
+            ("delta_sites", &deltas.sites),
+            ("cell_locations", &cell_locations),
+            ("delta_axes", &deltas.axes),
+            ("delta_plans", &deltas.plans),
+            ("delta_changes", &deltas.changes),
+            ("piston_plans", &piston_plans),
+            ("piston_actions", &piston_actions),
             ("direct_cases", &direct_cases),
             ("direct_programs", &direct_programs),
             ("command_blocks", &self.commands.blocks),

@@ -354,6 +354,7 @@ pub(super) fn module_path(program: Option<super::generated::GeneratedProgram>, m
     let flags = ["-std=c23", "-O3", "-ffreestanding", "-fno-builtin", "-Werror"];
     let mut hash = Sha256::new();
     hash.update(include_bytes!("generated.rs"));
+    hash.update(include_bytes!("generated/transitions.rs"));
     hash.update(include_bytes!("../routing.rs"));
     hash.update([u8::from(program.is_some())]);
     if let Some(identity) = identity {

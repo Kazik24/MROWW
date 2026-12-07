@@ -299,20 +299,20 @@ static void set_arranged(NEEngine *e, uint32_t index, uint32_t target, uint32_t 
     if (side) {
         if (old) {
             e->side_count[target]--;
-            if (analog) histogram_remove(e->side_histograms + (size_t)target * 16u, old);
+            if (analog) histogram_remove(e->side_histograms + (size_t)target * NE_HISTOGRAM_WORDS, old);
         }
         if (value) {
             e->side_count[target]++;
-            if (analog) histogram_add(e->side_histograms + (size_t)target * 16u, value);
+            if (analog) histogram_add(e->side_histograms + (size_t)target * NE_HISTOGRAM_WORDS, value);
         }
     } else {
         if (old) {
             e->input_count[target]--;
-            if (analog) histogram_remove(e->histograms + (size_t)target * 16u, old);
+            if (analog) histogram_remove(e->histograms + (size_t)target * NE_HISTOGRAM_WORDS, old);
         }
         if (value) {
             e->input_count[target]++;
-            if (analog) histogram_add(e->histograms + (size_t)target * 16u, value);
+            if (analog) histogram_add(e->histograms + (size_t)target * NE_HISTOGRAM_WORDS, value);
         }
     }
 }
@@ -438,6 +438,61 @@ static uint32_t route_reader(NEEngine *e, uint32_t reader_id, uint32_t account) 
     return route_reader_uncached(e, reader_id, account);
 }
 
+static inline void record_route_switch(NEEngine *e, uint32_t node, uint32_t *switched_count) {
+    if (components(e)[node].kind != 8u && !e->switched[node] &&
+        !(ne_lazy_wire_power(e) && components(e)[node].kind == 5u && e->watched_by_component[node] == NONE)) {
+        e->switched[node] = 1u;
+        e->switched_nodes[(*switched_count)++] = node;
+    }
+}
+
+#if defined(NE_STATIC_ROUTE_DELTAS)
+static inline uint32_t try_route_delta(NEEngine *e, uint32_t token, uint32_t site, uint32_t *switched_count) {
+    const uint32_t *plan = ne_static_delta_sites + site * 2u;
+    if (plan[0] == NONE - 1u) {
+        const uint32_t *row = ne_static_delta_tokens + token * 2u;
+        const uint32_t *axes = ne_static_delta_axes + row[0] * 2u;
+        uint32_t state = 0u;
+        for (uint32_t i = 0; i < row[1]; ++i)
+            state += e->token_digit[axes[i * 2u]] * axes[i * 2u + 1u];
+        plan = ne_static_delta_plans + (plan[1] + state) * 2u;
+    }
+    uint32_t cost = plan[0];
+    if (cost == NONE || e->tick_operations > NE_MAX_TICK_OPERATIONS || cost > NE_MAX_TICK_OPERATIONS - e->tick_operations)
+        return 0u; // Replay the canonical prefix when the whole transition does not fit.
+    e->tick_operations += cost;
+    e->work_count += cost;
+    const uint32_t *changes = ne_static_delta_changes + (plan[1] & 0x00ffffffu) * 2u;
+    for (uint32_t i = 0; i < (plan[1] >> 24u); ++i) {
+        uint32_t change = changes[2u * i], input = changes[2u * i + 1u], index = change & 0x00ffffffu;
+        uint8_t old = e->route_attenuation[index], next = (uint8_t)(change >> 24u);
+        e->route_next[index] = e->route_attenuation[index] = next;
+        if (input != NONE) {
+            uint32_t node = input & 0x00ffffffu;
+            uint8_t value = (input >> 24u) & 15u, before = e->arrangement_contributions[index];
+            e->arrangement_contributions[index] = value;
+            if (before != value) {
+                e->input_count[node] += (uint32_t)(value != 0u) - (uint32_t)(before != 0u);
+                if (input & (1u << 29u)) {
+                    if (before) histogram_remove(e->histograms + (size_t)node * NE_HISTOGRAM_WORDS, before);
+                    if (value) histogram_add(e->histograms + (size_t)node * NE_HISTOGRAM_WORDS, value);
+                }
+            }
+            if ((input & (1u << 28u)) && (old < 15u || next < 15u))
+                e->updated[node] = 0u;
+            continue;
+        }
+        const uint32_t *link = table(e, 25u) + index * 8u;
+        uint8_t strength = arrangement_output(e, link[3]);
+        set_arranged(e, index, link[0], link[1], strength > next ? (uint8_t)(strength - next) : 0u, input_reads_levels(e, link[0], link[1]));
+        if (strength > old || strength > next)
+            e->updated[link[0]] = 0u;
+        record_route_switch(e, link[0], switched_count);
+    }
+    return 1u;
+}
+#endif
+
 /**
  * Apply routing changes caused by a token placement change.
  *
@@ -477,11 +532,7 @@ static uint32_t route_refresh(NEEngine *e, uint32_t token, uint32_t *switched_co
             }
             if (strength > old || strength > next)
                 e->updated[link[0]] = 0u;
-            if (components(e)[link[0]].kind != 8u && !e->switched[link[0]] &&
-                !(ne_lazy_wire_power(e) && components(e)[link[0]].kind == 5u && e->watched_by_component[link[0]] == NONE)) {
-                e->switched[link[0]] = 1u;
-                e->switched_nodes[(*switched_count)++] = link[0];
-            }
+            record_route_switch(e, link[0], switched_count);
         }
     }
     return NE_OK;
@@ -583,6 +634,10 @@ static uint32_t consume(NEEngine *e) {
     return ++e->tick_operations > NE_MAX_TICK_OPERATIONS ? (e->error = NE_OPERATION_LIMIT) : NE_OK;
 }
 static uint32_t token_at(const NEEngine *e, uint32_t cell) {
+#if defined(NE_STATIC_UNIQUE_CELLS)
+    uint32_t token = ne_static_cell_locations[cell * 2u];
+    return token != NONE && e->token_cell[token] == cell ? token : NONE;
+#else
     const uint32_t *r = table(e, 16u) + cell * 7u;
     for (uint32_t i = 0; i < r[2]; ++i) {
         uint32_t t = table(e, 17u)[r[1] + i];
@@ -590,6 +645,7 @@ static uint32_t token_at(const NEEngine *e, uint32_t cell) {
             return t;
     }
     return NONE;
+#endif
 }
 /**
  * Resolve note playback metadata for the block currently projected at a cell.
@@ -659,6 +715,10 @@ static uint32_t update_note(NEEngine *e, uint32_t node) {
  * recipients; retain fallback notifications for cells without sampled programs.
  */
 static uint32_t notify_shape(NEEngine *e, uint32_t cell) {
+#if defined(NE_STATIC_UNIQUE_CELLS)
+    if (ne_static_cell_locations[cell * 2u + 1u] >> 31u)
+        return NE_OK;
+#endif
     const uint32_t *steps = table(e, 53u) + cell * 2u;
     for (uint32_t i = 0; i < steps[1]; ++i) {
         const uint32_t *s = table(e, 54u) + (steps[0] + i) * 7u;
@@ -791,19 +851,19 @@ static void graph_materialize(NEEngine *e) {
     for (uint32_t node=0;node<engine_program(e)->component_count;++node) {
         if (ne_static_graph_rows[(size_t)node*2u+1u]==NONE) continue;
         e->input_count[node]=0u;
-        for (uint32_t level=0;level<16u;++level) e->histograms[(size_t)node*16u+level]=0u;
+        for (uint32_t level=0;level<NE_HISTOGRAM_WORDS;++level) e->histograms[(size_t)node*NE_HISTOGRAM_WORDS+level]=0u;
     }
     for (uint32_t i=0;i<engine_program(e)->link_count;++i) {
         uint32_t node=read_u32(links(e)+(size_t)i*12u+4u);
         if (!links(e)[(size_t)i*12u+9u] || ne_static_graph_rows[(size_t)node*2u+1u]==NONE) continue;
         uint8_t value=e->contributions[i];
-        if (value) { e->input_count[node]++; histogram_add(e->histograms+(size_t)node*16u,value); }
+        if (value) { e->input_count[node]++; histogram_add(e->histograms+(size_t)node*NE_HISTOGRAM_WORDS,value); }
     }
     for (uint32_t i=0;i<engine_program(e)->arrangement_link_count;++i) {
         uint32_t node=table(e,25u)[(size_t)i*8u];
         if (ne_static_graph_rows[(size_t)node*2u+1u]==NONE) continue;
         uint8_t value=graph_contribution(e,i); e->arrangement_contributions[i]=value;
-        if (value) { e->input_count[node]++; histogram_add(e->histograms+(size_t)node*16u,value); }
+        if (value) { e->input_count[node]++; histogram_add(e->histograms+(size_t)node*NE_HISTOGRAM_WORDS,value); }
     }
 }
 static inline __attribute__((always_inline)) uint32_t graph_replay(NEEngine *e,uint32_t start,uint32_t count,uint32_t switched) {
@@ -816,6 +876,28 @@ static inline __attribute__((always_inline)) uint32_t graph_replay(NEEngine *e,u
     return switched;
 }
 #endif
+#if defined(NE_STATIC_PISTON_NOTIFICATIONS)
+static inline uint32_t notify_planned_pistons(NEEngine *e, const uint32_t *plan) {
+    const uint32_t *actions = ne_static_piston_actions + plan[0] * 2u;
+    uint32_t remaining = plan[1] & 255u, count = (plan[1] >> 8u) & 255u;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t target = actions[2u * i], gap = actions[2u * i + 1u];
+        // A queue capacity error must expose exactly the work before this callback.
+        e->tick_operations += gap;
+        e->work_count += gap;
+        remaining -= gap;
+        if (notification_ready(e, target)) {
+            uint32_t status = update_piston(e, notification_component(target));
+            if (status)
+                return status;
+        }
+    }
+    e->tick_operations += remaining;
+    e->work_count += remaining;
+    return NE_OK;
+}
+#endif
+
 static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
     uint32_t old = e->token_cell[token];
     if (old == position)
@@ -823,6 +905,11 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
     if (old != NONE && position != NONE)
         return e->error = NE_INVALID;
     uint32_t cell = position != NONE ? position : old, local = NONE;
+#if defined(NE_STATIC_UNIQUE_CELLS)
+    if (ne_static_cell_locations[cell * 2u] != token)
+        return e->error = NE_INVALID;
+    local = ne_static_cell_locations[cell * 2u + 1u] & 0x7fffffffu;
+#else
     const uint32_t *cells = table(e, 12u) + token * 2u;
     for (uint32_t i = 0; i < cells[1]; ++i)
         if (table(e, 13u)[cells[0] + i] == cell) {
@@ -831,10 +918,15 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
         }
     if (local == NONE)
         return e->error = NE_INVALID;
+#endif
     e->token_cell[token] = position;
     e->token_digit[token] = position == NONE ? 0u : local + 1u;
     uint32_t switched_count = 0u, changed_count = 0u;
-    if (route_refresh(e, token, &switched_count))
+    if (
+#if defined(NE_STATIC_ROUTE_DELTAS)
+        !try_route_delta(e, token, (table(e, 18u)[token * 2u] + local) * 2u + (position != NONE), &switched_count) &&
+#endif
+        route_refresh(e, token, &switched_count))
         return e->error;
     const uint32_t *affected = table(e, 14u) + token * 2u;
     for (uint32_t i = 0; i < affected[1]; ++i)
@@ -847,6 +939,18 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
     uint32_t flat_start = position != NONE ? row[8] : row[6];
     uint32_t flat_count = position != NONE ? row[9] : row[7];
     uint32_t flat = !e->error && flat_start != NONE && flat_count <= NE_MAX_TICK_OPERATIONS - e->tick_operations;
+#if defined(NE_STATIC_PISTON_NOTIFICATIONS)
+    const uint32_t *notifications = ne_static_piston_plans + ((table(e, 18u)[token * 2u] + local) * 2u + (position != NONE)) * 2u;
+    uint32_t notification_cost = notifications[1] & 255u;
+    if ((notifications[1] & (1u << 17u)) && !switched_count && e->graph_active && flat &&
+        notification_cost <= NE_MAX_TICK_OPERATIONS - e->tick_operations - flat_count &&
+        e->groups[row[14]] == (position == NONE ? row[15] : 0u)) {
+        e->groups[row[14]] = position == NONE ? 0u : row[15];
+        e->tick_operations += flat_count;
+        e->work_count += flat_count;
+        return notify_planned_pistons(e, notifications);
+    }
+#endif
     if (flat) {
 #if defined(NE_STATIC_DIRECT_RANGES)
         if (row[14] != NONE && e->groups[row[14]] == (position == NONE ? row[15] : 0u)) {
@@ -951,7 +1055,16 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
             switched_count = apply_movement_flip(e, flip, switched_count);
         }
     }
-    if (notify_shape(e, table(e, 13u)[cells[0] + local]))
+#if defined(NE_STATIC_PISTON_NOTIFICATIONS)
+    if (notifications[0] != NONE && (!switched_count || !(notifications[1] & (1u << 16u))) &&
+        e->tick_operations <= NE_MAX_TICK_OPERATIONS && notification_cost <= NE_MAX_TICK_OPERATIONS - e->tick_operations) {
+        uint32_t status = notify_planned_pistons(e, notifications);
+        if (status || !switched_count)
+            return status;
+        goto process_switched;
+    }
+#endif
+    if (notify_shape(e, cell))
         return e->error;
     if (!ne_lazy_wire_power(e)) for (uint32_t i = 0; i < switched_count; ++i) {
         uint32_t node = e->switched_nodes[i];
@@ -1011,6 +1124,9 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
                 return result;
         }
     }
+#if defined(NE_STATIC_PISTON_NOTIFICATIONS)
+process_switched:
+#endif
     for (uint32_t i = 0; i < switched_count; ++i) {
         uint32_t node = e->switched_nodes[i];
         if (!e->switched[node])
@@ -1065,7 +1181,9 @@ static uint32_t request_piston(NEEngine *e, uint32_t piston, uint32_t event) {
         return NE_OK;
     if (e->piston_event_count == e->piston_event_capacity)
         return e->error = NE_CAPACITY;
-    uint32_t at = (e->piston_event_first + e->piston_event_count) % e->piston_event_capacity;
+    uint32_t at = e->piston_event_first + e->piston_event_count;
+    if (at >= e->piston_event_capacity)
+        at -= e->piston_event_capacity;
     e->piston_events[at * 2u] = piston;
     e->piston_events[at * 2u + 1u] = event;
     e->piston_event_count++;
@@ -1173,13 +1291,15 @@ static uint32_t finish_piston(NEEngine *e, uint32_t slot, uint32_t interrupted) 
             return status;
     } else {
         e->piston_flags[m.piston] &= (uint8_t)~(8u | 1u);
-        set_component(e, p[0], 0u);
+        e->component_state[p[0]] = 0u; // A piston base has zero electrical output in both states.
         if ((status = notify(e, p[0], 1u, 1u)))
             return status;
     }
     return interrupted ? NE_OK : update_piston(e, p[0]);
 }
 static uint32_t heads_blocked(const NEEngine *e, uint32_t piston, uint32_t table_index) {
+    if (!table_words(e, 10u))
+        return 0u;
     const uint32_t *r = table(e, table_index) + piston * 2u;
     for (uint32_t i = 0; i < r[1]; ++i)
         if (e->piston_flags[table(e, 10u)[r[0] + i]] & (2u | 4u))
@@ -1197,7 +1317,7 @@ static uint32_t heads_blocked(const NEEngine *e, uint32_t piston, uint32_t table
 static uint32_t run_piston_events(NEEngine *e) {
     while (e->piston_event_count) {
         uint32_t at = e->piston_event_first, piston = e->piston_events[at * 2u], event = e->piston_events[at * 2u + 1u];
-        e->piston_event_first = (at + 1u) % e->piston_event_capacity;
+        e->piston_event_first = at + 1u == e->piston_event_capacity ? 0u : at + 1u;
         e->piston_event_count--;
         const uint32_t *p = table(e, 7u) + piston * 10u;
         uint32_t extending = event == 0u, status;
@@ -1250,6 +1370,10 @@ static uint32_t run_piston_events(NEEngine *e) {
         if (token != NONE && far_blocked)
             continue;
         if (token != NONE) {
+#if defined(NE_STATIC_UNIQUE_CELLS)
+            if (ne_static_cell_locations[p[2] * 2u] != token)
+                return e->error = NE_UNSUPPORTED;
+#else
             const uint32_t *r = table(e, 12u) + token * 2u;
             uint32_t legal = 0u;
             for (uint32_t i = 0; i < r[1]; ++i)
@@ -1257,6 +1381,7 @@ static uint32_t run_piston_events(NEEngine *e) {
                     legal = 1u;
             if (!legal)
                 return e->error = NE_UNSUPPORTED;
+#endif
         }
         if (onward != NONE) {
             if (mate == NONE)
@@ -1268,7 +1393,7 @@ static uint32_t run_piston_events(NEEngine *e) {
         if (token != NONE && (status = set_token_pos(e, token, NONE)))
             return status;
         e->piston_flags[piston] |= 1u;
-        set_component(e, p[0], 1u);
+        e->component_state[p[0]] = 1u;
         e->piston_flags[piston] |= 4u;
         if ((status = add_motion(e, piston, token, p[2], 1u, 1u)) || (status = notify_shape(e, p[1])) ||
             (status = notify_home(e, piston)))

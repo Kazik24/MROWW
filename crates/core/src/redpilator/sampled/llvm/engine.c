@@ -17,6 +17,14 @@
 #define PASSIVE_TICK 0x80000000u
 #define PISTON_HEAD_NOTIFICATION 0x80000000u
 
+#if defined(NE_STATIC_PACKED_HISTOGRAMS)
+typedef uint64_t NEHistogramWord;
+#define NE_HISTOGRAM_WORDS 1u
+#else
+typedef uint32_t NEHistogramWord;
+#define NE_HISTOGRAM_WORDS 16u
+#endif
+
 typedef struct {
     uint32_t piston, token, destination, order, flags, next;
     uint64_t start, landing;
@@ -46,8 +54,8 @@ typedef struct {
     uint32_t *input_count;
     uint32_t *pending_count;
     uint32_t *side_count;
-    uint32_t *histograms;
-    uint32_t *side_histograms;
+    NEHistogramWord *histograms;
+    NEHistogramWord *side_histograms;
     uint8_t *comparator_outputs;
     uint8_t *reactive_strengths;
     uint8_t has_reactive;
@@ -380,6 +388,18 @@ static uint32_t notify(NEEngine *e, uint32_t source, uint8_t shape, uint8_t upda
 }
 
 /* Bucket zero stores occupied nonzero levels; duplicate contributions retain their counts. */
+#if defined(NE_STATIC_PACKED_HISTOGRAMS)
+// At most 15 incoming contributions can occupy any single strength bin.
+static inline void histogram_remove(NEHistogramWord *histogram, uint32_t level) {
+    *histogram -= UINT64_C(1) << (level * 4u);
+}
+static inline void histogram_add(NEHistogramWord *histogram, uint32_t level) {
+    *histogram += UINT64_C(1) << (level * 4u);
+}
+static uint8_t histogram_strength(const NEHistogramWord *histogram) {
+    return (uint8_t)((63u - (unsigned)__builtin_clzll(*histogram | UINT64_C(1))) / 4u);
+}
+#else
 static inline void histogram_remove(uint32_t *histogram, uint32_t level) {
     if (!--histogram[level])
         histogram[0] &= ~(1u << level);
@@ -391,6 +411,7 @@ static inline void histogram_add(uint32_t *histogram, uint32_t level) {
 static uint8_t histogram_strength(const uint32_t *histogram) {
     return (uint8_t)(31u - (uint32_t)__builtin_clz(histogram[0] | 1u));
 }
+#endif
 static uint32_t input_reads_levels(const NEEngine *e, uint32_t node, uint32_t side) {
     uint8_t kind = components(e)[node].kind;
     return kind == 9u || (!side && kind == 5u);
@@ -414,11 +435,11 @@ static void change_side_outputs(NEEngine *e, uint32_t node, uint8_t old, uint8_t
         uint8_t after = value > attenuation ? (uint8_t)(value - attenuation) : 0u;
         if (before) {
             e->side_count[target]--;
-            if (input_reads_levels(e, target, 1u)) histogram_remove(e->side_histograms + (size_t)target * 16u, before);
+            if (input_reads_levels(e, target, 1u)) histogram_remove(e->side_histograms + (size_t)target * NE_HISTOGRAM_WORDS, before);
         }
         if (after) {
             e->side_count[target]++;
-            if (input_reads_levels(e, target, 1u)) histogram_add(e->side_histograms + (size_t)target * 16u, after);
+            if (input_reads_levels(e, target, 1u)) histogram_add(e->side_histograms + (size_t)target * NE_HISTOGRAM_WORDS, after);
         }
     }
 }
@@ -444,11 +465,11 @@ static void set_contribution(NEEngine *e, uint32_t index, uint8_t value) {
     if (link[9] && old != value) {
         if (old) {
             e->input_count[target]--;
-            if (input_reads_levels(e, target, 0u)) histogram_remove(e->histograms + (size_t)target * 16u, old);
+            if (input_reads_levels(e, target, 0u)) histogram_remove(e->histograms + (size_t)target * NE_HISTOGRAM_WORDS, old);
         }
         if (value) {
             e->input_count[target]++;
-            if (input_reads_levels(e, target, 0u)) histogram_add(e->histograms + (size_t)target * 16u, value);
+            if (input_reads_levels(e, target, 0u)) histogram_add(e->histograms + (size_t)target * NE_HISTOGRAM_WORDS, value);
         }
     }
     if ((old != 0u) != (value != 0u) ||
@@ -459,7 +480,7 @@ static void set_contribution(NEEngine *e, uint32_t index, uint8_t value) {
 static uint8_t input_strength(const NEEngine *engine, uint32_t component) {
     if (!engine->input_count[component])
         return 0u;
-    return histogram_strength(engine->histograms + (size_t)component * 16u);
+    return histogram_strength(engine->histograms + (size_t)component * NE_HISTOGRAM_WORDS);
 }
 
 static uint8_t comparator_override(const NEEngine *e, uint32_t value) {
@@ -473,7 +494,7 @@ static uint8_t comparator_override(const NEEngine *e, uint32_t value) {
 static void comparator_result(const NEEngine *engine, uint32_t component, uint8_t *level, uint8_t *powered) {
     const uint32_t *settings = table(engine, 42u) + component * 4u;
     uint8_t rear = input_strength(engine, component);
-    uint8_t side = histogram_strength(engine->side_histograms + (size_t)component * 16u);
+    uint8_t side = histogram_strength(engine->side_histograms + (size_t)component * NE_HISTOGRAM_WORDS);
     if (settings[1])
         rear = comparator_override(engine, settings[1]);
     else if (rear < 15u && settings[2])
@@ -624,21 +645,23 @@ static uint32_t update_component(NEEngine *e, uint32_t node) {
  *
  * Inputs: The engine and notification ID, including optional piston-head routing.
  *
- * Handle head-route forwarding separately, compare the component's update stamp with the phase and
- * dispatch only a newly required update.
+ * Check head eligibility separately. For ordinary notifications, claim the component's phase stamp.
  */
-static uint32_t update_once(NEEngine *e, uint32_t node) {
+static inline uint32_t notification_ready(NEEngine *e, uint32_t node) {
     if (node & PISTON_HEAD_NOTIFICATION) {
-        node = notification_component(node);
-        uint32_t piston = e->piston_by_component[node];
-        if (piston == NONE || (e->piston_flags[piston] & (2u | 4u)) != 2u)
-            return NE_OK;
-        return update_piston(e, node);
+        uint32_t piston = e->piston_by_component[notification_component(node)];
+        return piston != NONE && (e->piston_flags[piston] & (2u | 4u)) == 2u;
     }
     if (e->updated[node] == e->phase)
-        return NE_OK;
+        return 0u;
     e->updated[node] = e->phase;
-    return update_component(e, node);
+    return 1u;
+}
+
+static uint32_t update_once(NEEngine *e, uint32_t node) {
+    if (!notification_ready(e, node))
+        return NE_OK;
+    return node & PISTON_HEAD_NOTIFICATION ? update_piston(e, notification_component(node)) : update_component(e, node);
 }
 
 static uint32_t update_wire_watcher(NEEngine *e, uint32_t node) {
@@ -1217,8 +1240,8 @@ size_t ne_state_size(const MchprsNativeProgramDescriptor *program, const uint8_t
     bytes = align8(bytes) + count * sizeof(uint32_t);
     bytes = align8(bytes) + count * sizeof(uint32_t);
     bytes = align8(bytes) + count * sizeof(uint32_t);
-    bytes = align8(bytes) + count * 16u * sizeof(uint32_t);
-    bytes = align8(bytes) + count * 16u * sizeof(uint32_t);
+    bytes = align8(bytes) + count * NE_HISTOGRAM_WORDS * sizeof(NEHistogramWord);
+    bytes = align8(bytes) + count * NE_HISTOGRAM_WORDS * sizeof(NEHistogramWord);
     bytes = align8(bytes) + count;
     bytes = align8(bytes) + table_words(&view, 45u) / 5u;
     bytes = align8(bytes) + count;
@@ -1289,10 +1312,10 @@ uint32_t ne_create(const MchprsNativeProgramDescriptor *program, const uint8_t *
     offset = align8(offset + (size_t)program->component_count * sizeof(uint32_t));
     engine->side_count = (uint32_t *)(base + offset);
     offset = align8(offset + (size_t)program->component_count * sizeof(uint32_t));
-    engine->histograms = (uint32_t *)(base + offset);
-    offset = align8(offset + (size_t)program->component_count * 16u * sizeof(uint32_t));
-    engine->side_histograms = (uint32_t *)(base + offset);
-    offset = align8(offset + (size_t)program->component_count * 16u * sizeof(uint32_t));
+    engine->histograms = (NEHistogramWord *)(base + offset);
+    offset = align8(offset + (size_t)program->component_count * NE_HISTOGRAM_WORDS * sizeof(NEHistogramWord));
+    engine->side_histograms = (NEHistogramWord *)(base + offset);
+    offset = align8(offset + (size_t)program->component_count * NE_HISTOGRAM_WORDS * sizeof(NEHistogramWord));
     engine->comparator_outputs = base + offset;
     offset = align8(offset + program->component_count);
     engine->reactive_strengths = base + offset;
@@ -1346,9 +1369,9 @@ uint32_t ne_create(const MchprsNativeProgramDescriptor *program, const uint8_t *
         engine->side_count[i] = 0u;
         engine->watched_by_component[i] = UINT32_MAX;
         engine->updated[i] = 0u;
-        for (uint32_t level = 0; level < 16u; ++level) {
-            engine->histograms[(size_t)i * 16u + level] = 0u;
-            engine->side_histograms[(size_t)i * 16u + level] = 0u;
+        for (uint32_t level = 0; level < NE_HISTOGRAM_WORDS; ++level) {
+            engine->histograms[(size_t)i * NE_HISTOGRAM_WORDS + level] = 0u;
+            engine->side_histograms[(size_t)i * NE_HISTOGRAM_WORDS + level] = 0u;
         }
     }
     for (uint32_t i = 0; i < program->watched_wire_count; ++i) {
@@ -1385,7 +1408,7 @@ uint32_t ne_create(const MchprsNativeProgramDescriptor *program, const uint8_t *
                 uint32_t target = side_data[index];
                 uint8_t level = (uint8_t)(strength - side_data[index + 1u]);
                 engine->side_count[target]++;
-                if (input_reads_levels(engine, target, 1u)) histogram_add(engine->side_histograms + (size_t)target * 16u, level);
+                if (input_reads_levels(engine, target, 1u)) histogram_add(engine->side_histograms + (size_t)target * NE_HISTOGRAM_WORDS, level);
             }
         }
     }
