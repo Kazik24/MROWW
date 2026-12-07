@@ -24,6 +24,7 @@ pub(super) struct GeneratedProgram {
     lazy_wire_power: bool,
     command_components: Vec<u32>,
     command_neighbors: Vec<u32>,
+    route_cache: Vec<u32>,
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -71,8 +72,8 @@ mod tests {
         assert_eq!(a.identity, same.identity);
         assert_eq!(a.encoded.blob.len(), changed.encoded.blob.len());
         assert_ne!(a.identity, changed.identity);
-        assert_ne!(a.identity, GeneratedProgram::with_tick_capacity(&program(0), 1).unwrap().identity);
-        assert!(GeneratedProgram::with_tick_capacity(&program(0), u32::MAX).is_err());
+        assert_ne!(a.identity, GeneratedProgram::with_tick_capacity(&program(0), 1, None).unwrap().identity);
+        assert!(GeneratedProgram::with_tick_capacity(&program(0), u32::MAX, None).is_err());
         let mut relaxed = program(0);
         relaxed.enable_relaxed_wire_shapes().unwrap();
         assert_ne!(a.identity, GeneratedProgram::new(&relaxed).unwrap().identity);
@@ -101,9 +102,35 @@ mod tests {
         assert_eq!(bits, 3);
         assert_eq!(direct_cases, [0, 19, 2, 11]);
         assert_eq!(&direct_plans[..10], &[0, 1, 0, 0, 0, 0, 0, 6, u32::MAX, 0]);
-        assert_eq!(&direct_plans[10..], &[0, 3, 0, 0]);
+        assert_eq!(&direct_plans[10..], &[0, 3, 0, 0, u32::MAX, 0]);
         assert_eq!(&steps[..6], &original[..6]);
         assert_eq!(&steps[6..], &[0, 19, 2, 11]);
+        let flat = bytes(&[0, 1, 0, 0, 0, 0, 0, 3, 3, 3]);
+        let mut steps = original;
+        let ([_, flat], _) = direct_movement_ranges(&flat, &cases, &mut steps, &[0, 1, 1, 2, 2, 2, 3]).unwrap();
+        assert_eq!(&flat[14..], &[7, 1]);
+    }
+
+    #[test]
+    fn movement_skips_only_charge_for_pistons_without_notification_triggers() {
+        let mut components = [0; 2 * COMPONENT_BYTES];
+        components[12] = 8;
+        let steps = [
+            [0, 0, 0, 0, 0],
+            [0x8000_0000, 0, 0, 0, 0],
+            [0, 1, 0, 0, 0],
+            [1, 0, 0, 0, 0],
+            [0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 1],
+        ]
+        .concat();
+        let skip = movement_notification_skips(&bytes(&steps), &components);
+        assert_eq!(skip, [0x0102, 0]);
+        let steps = [0, 0, 0, 0, 0].repeat(260);
+        let skip = bytes(&movement_notification_skips(&bytes(&steps), &components));
+        assert_eq!(&skip[..7], &[255, 255, 255, 255, 255, 255, 254]);
+        assert_eq!(&skip[257..], &[3, 2, 1]);
+        assert!(movement_notification_skips(&bytes(&[0, 1, 0, 0, 0]), &components).is_empty());
     }
 
     #[test]
@@ -349,7 +376,7 @@ fn direct_movement_ranges(plans: &[u8], cases: &[u8], steps: &mut [u32], prefix:
         [first, count | retained << bits]
     };
     let direct_cases = cases.chunks_exact(8).flat_map(|row| range(read(row, 0), read(row, 1))).collect();
-    let mut direct_plans = Vec::with_capacity(plans.len() / 40 * 14);
+    let mut direct_plans = Vec::with_capacity(plans.len() / 40 * 16);
     for row in plans.chunks_exact(40) {
         direct_plans.extend((0..10).map(|i| read(row, i)));
         for edge in [6, 8] {
@@ -360,6 +387,12 @@ fn direct_movement_ranges(plans: &[u8], cases: &[u8], steps: &mut [u32], prefix:
             } else {
                 [prefix[start as usize], prefix[start as usize + count as usize] - prefix[start as usize]]
             });
+        }
+        if read(row, 1) == 1 && read(row, 6) != u32::MAX && read(row, 8) != u32::MAX {
+            let step = read(row, 0) as usize * 10;
+            direct_plans.extend_from_slice(&steps[step..step + 2]);
+        } else {
+            direct_plans.extend([u32::MAX, 0]);
         }
     }
     for row in steps.chunks_exact_mut(10) {
@@ -405,6 +438,25 @@ fn movement_dependency_masks(plans: &[u8], steps: &[u8], dependencies: &[u8]) ->
             [mask as u32, (mask >> 32) as u32]
         })
         .collect()
+}
+
+// Pistons never enter the switched list. Without a watcher or wire dependency these rows only charge work.
+fn movement_notification_skips(steps: &[u8], components: &[u8]) -> Vec<u32> {
+    let count = steps.len() / 20;
+    let mut words = vec![0; count.div_ceil(4)];
+    let mut run = 0u8;
+    let mut any = false;
+    for (index, row) in steps.chunks_exact(20).enumerate().rev() {
+        let node = u32::from_le_bytes(row[..4].try_into().unwrap()) & 0x7fff_ffff;
+        if components[node as usize * COMPONENT_BYTES + 12] == 8 && row[4..12] == [0; 8] && row[16..20] == [0; 4] {
+            run = run.saturating_add(1);
+            words[index / 4] |= u32::from(run) << (index % 4 * 8);
+            any = true;
+        } else {
+            run = 0;
+        }
+    }
+    if any { words } else { Vec::new() }
 }
 
 // Component group/offset rows, packed level/count values, retained flips, and canonical prefix offsets.
@@ -537,10 +589,10 @@ fn mark_analog_flips(flips: &mut [u8], initial: &[mchprs_blocks::blocks::Block])
 impl GeneratedProgram {
     #[cfg(test)]
     pub(super) fn new(program: &Program) -> Result<Self, ScratchError> {
-        Self::with_tick_capacity(program, 0)
+        Self::with_tick_capacity(program, 0, None)
     }
 
-    pub(super) fn with_tick_capacity(program: &Program, initial_tick_capacity: u32) -> Result<Self, ScratchError> {
+    pub(super) fn with_tick_capacity(program: &Program, initial_tick_capacity: u32, monitor: Option<&TaskMonitor>) -> Result<Self, ScratchError> {
         let components = u32::try_from(program.initial.len()).map_err(|_| super::overflow())?;
         let event_capacity = components
             .checked_mul(2)
@@ -565,6 +617,12 @@ impl GeneratedProgram {
                 program.outgoing[wire].is_empty() && program.outgoing_arrangements[wire].is_empty() && program.side_outputs[wire].is_empty()
             });
         let mut encoded = LlvmProgram::encode(program)?;
+        let route_cache = if let Some(graph) = &program.routing {
+            let token_radices: Vec<_> = program.tokens.iter().map(|token| token.cells.len() + 1).collect();
+            graph.native_route_cache(&token_radices, &program.arrangement_links, monitor)?
+        } else {
+            Vec::new()
+        };
         let directory = encoded.descriptor.source_offset as usize + encoded.descriptor.source_count as usize * 4;
         let at = directory + 22 * 8;
         let offset = u32::from_le_bytes(encoded.blob[at..at + 4].try_into().unwrap()) as usize;
@@ -621,6 +679,7 @@ impl GeneratedProgram {
             lazy_wire_power,
             command_components,
             command_neighbors,
+            route_cache,
         })
     }
 
@@ -746,6 +805,14 @@ impl GeneratedProgram {
         } else {
             Vec::new()
         };
+        let movement_skips = if self.lazy_wire_power {
+            movement_notification_skips(section(23), &blob[p.component_offset as usize..p.source_offset as usize])
+        } else {
+            Vec::new()
+        };
+        if !movement_skips.is_empty() {
+            header.push_str("#define NE_STATIC_MOVEMENT_SKIPS 1\n");
+        }
         header.push_str("#define NE_OPTIMIZED_MOVEMENT_STEPS 1\n");
         // Paired measurements regressed with eager strict-mode wire refreshes.
         if self.lazy_wire_power {
@@ -784,6 +851,9 @@ impl GeneratedProgram {
         if !output_splits.is_empty() {
             header.push_str("#define NE_STATIC_OUTPUT_SPLITS 1\n");
         }
+        if !self.route_cache.is_empty() {
+            header.push_str("#define NE_STATIC_ROUTE_CACHE 1\n");
+        }
         for (name, words) in [
             ("graph_rows", &graph[0]),
             ("graph_values", &graph[1]),
@@ -791,6 +861,8 @@ impl GeneratedProgram {
             ("graph_prefix", &graph[3]),
             ("movement_steps", &movement_steps),
             ("movement_masks", &movement_masks),
+            ("movement_skips", &movement_skips),
+            ("route_cache", &self.route_cache),
             ("direct_cases", &direct_cases),
             ("direct_programs", &direct_programs),
             ("command_blocks", &self.commands.blocks),

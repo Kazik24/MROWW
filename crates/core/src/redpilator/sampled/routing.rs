@@ -7,6 +7,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const MAX_LOCAL_ROUTING_ROWS: usize = 8 * 1024 * 1024;
+const MAX_NATIVE_ROUTE_CACHE_WORDS: usize = 4 * 1024 * 1024;
+const MAX_NATIVE_ROUTE_CACHE_STATES: usize = 64;
+const MAX_NATIVE_ROUTE_CACHE_OPERATIONS: usize = 1_000_000;
+const MAX_NATIVE_ROUTE_CACHE_VISITS: usize = 64 * 1024 * 1024;
+
+fn native_route_cache_overflow() -> ScratchError {
+    ScratchError {
+        position: None,
+        reason: "native reader route cache capacity overflow",
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Axis {
@@ -659,6 +670,121 @@ impl WireGraph {
         Ok(())
     }
 
+    /// Precompute exact routed-reader results for small token-state domains.
+    ///
+    /// Inputs: Token radices and the program's arrangement links.
+    ///
+    /// Build a bounded immutable lookup keyed by each reader's complete routing dependency state. Store
+    /// exact wire-visit costs and packed link-order attenuations; invalid, over-budget or unbuilt states
+    /// retain a sentinel so the runtime can reproduce the canonical path.
+    pub(super) fn native_route_cache(
+        &self,
+        token_radices: &[usize],
+        links: &[super::program::ArrangementLink],
+        monitor: Option<&TaskMonitor>,
+    ) -> Result<Vec<u32>, ScratchError> {
+        const ROW_WORDS: usize = 4;
+        if self.readers.len() > MAX_NATIVE_ROUTE_CACHE_WORDS / ROW_WORDS {
+            return Ok(Vec::new());
+        }
+        let mut rows = vec![u32::MAX; self.readers.len() * ROW_WORDS];
+        let mut axes = Vec::new();
+        let mut reader_axes = Vec::new();
+        let mut costs = Vec::new();
+        let mut values = Vec::new();
+        let mut digits = vec![0usize; token_radices.len()];
+        let mut updates = Vec::new();
+        let mut search = Search::default();
+        let mut total_visits = 0usize;
+
+        'readers: for (reader_id, reader) in self.readers.iter().enumerate() {
+            if monitor.is_some_and(TaskMonitor::cancelled) {
+                return Err(ScratchError {
+                    position: None,
+                    reason: "LLVM compilation cancelled",
+                });
+            }
+            let mut state_count = 1usize;
+            reader_axes.clear();
+            for &token in &reader.dependencies {
+                let radix = *token_radices.get(token).ok_or_else(native_route_cache_overflow)?;
+                if radix == 0 || state_count > MAX_NATIVE_ROUTE_CACHE_STATES / radix {
+                    continue 'readers;
+                }
+                reader_axes.extend([u32::try_from(token).map_err(|_| native_route_cache_overflow())?, state_count as u32]);
+                state_count *= radix;
+            }
+            let result_words = state_count.saturating_mul(reader.links.len()).div_ceil(4);
+            let available = MAX_NATIVE_ROUTE_CACHE_WORDS - rows.len() - axes.len() - costs.len() - values.len();
+            if reader_axes.len().saturating_add(state_count).saturating_add(result_words) > available {
+                continue;
+            }
+
+            // All four offsets and lengths fit in u32 under the module-wide word limit.
+            let row = &mut rows[reader_id * ROW_WORDS..][..ROW_WORDS];
+            row.copy_from_slice(&[
+                axes.len() as u32,
+                reader.dependencies.len() as u32,
+                costs.len() as u32,
+                values.len() as u32,
+            ]);
+            axes.extend_from_slice(&reader_axes);
+
+            let cost_start = costs.len();
+            costs.resize(cost_start + state_count, u32::MAX);
+            let value_start = values.len();
+            values.resize(value_start + result_words, 0);
+            for state in 0..state_count {
+                if total_visits >= MAX_NATIVE_ROUTE_CACHE_VISITS {
+                    break;
+                }
+                let mut remainder = state;
+                for &token in &reader.dependencies {
+                    let radix = token_radices[token];
+                    digits[token] = remainder % radix;
+                    remainder /= radix;
+                }
+                search.remaining = Some(MAX_NATIVE_ROUTE_CACHE_OPERATIONS.min(MAX_NATIVE_ROUTE_CACHE_VISITS - total_visits));
+                search.spent = 0;
+                updates.clear();
+                let result = self.reader_attenuations(reader_id, links, |Axis::Token(token, _)| digits[token], &mut search, &mut updates);
+                total_visits += search.spent;
+                if result.is_ok() {
+                    costs[cost_start + state] = search.spent as u32;
+                    debug_assert_eq!(updates.len(), reader.links.len());
+                    for (index, &(_, attenuation)) in updates.iter().enumerate() {
+                        let byte = state * reader.links.len() + index;
+                        values[value_start + byte / 4] |= u32::from(attenuation) << ((byte % 4) * 8);
+                    }
+                }
+            }
+            if total_visits >= MAX_NATIVE_ROUTE_CACHE_VISITS {
+                break;
+            }
+        }
+
+        if costs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let axes_offset = rows.len();
+        let costs_offset = axes_offset + axes.len();
+        let values_offset = costs_offset + costs.len();
+        for row in rows.chunks_exact_mut(ROW_WORDS) {
+            if row[2] != u32::MAX {
+                row[0] += axes_offset as u32;
+                row[2] += costs_offset as u32;
+                row[3] += values_offset as u32;
+            }
+        }
+        let mut cache = Vec::with_capacity(values_offset + values.len());
+        cache.extend(rows);
+        cache.extend(axes);
+        cache.extend(costs);
+        cache.extend(values);
+        debug_assert!(cache.len() <= MAX_NATIVE_ROUTE_CACHE_WORDS);
+        Ok(cache)
+    }
+
     /// Find power sources connected to a wire in the current arrangement.
     ///
     /// Inputs: The root world position, token-digit selector and reusable search/budget state.
@@ -859,6 +985,19 @@ mod tests {
             assert_eq!(actual.reason, expected.reason);
             assert_eq!(new_search.spent, old_search.spent);
         }
+        graph.readers[0].dependencies = vec![0];
+        let cache = graph.native_route_cache(&[2], &links, None).unwrap();
+        assert_eq!(&cache[..4], &[4, 1, 6, 8]);
+        assert_eq!(&cache[4..6], &[0, 1]);
+        assert_eq!(&cache[6..8], &[10, u32::MAX]);
+        assert_eq!(cache[8].to_le_bytes(), [2, 0, u8::MAX, 0]);
+        assert_eq!(cache[9], 1);
+        assert_eq!(cache[10], 0);
+        graph.readers[0].dependencies = (0..7).collect();
+        assert!(graph.native_route_cache(&[2; 7], &links, None).unwrap().is_empty());
+        let monitor = TaskMonitor::default();
+        monitor.cancel();
+        assert!(graph.native_route_cache(&[2; 7], &links, Some(&monitor)).is_err());
     }
 
     #[test]

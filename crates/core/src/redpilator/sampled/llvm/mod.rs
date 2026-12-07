@@ -239,7 +239,7 @@ impl LlvmRuntime {
         }
         let initial_ticks = InitialTicks::encode(program, ticks)?;
         let encoding_started = std::time::Instant::now();
-        let generated = generated::GeneratedProgram::with_tick_capacity(program, initial_ticks.entries.len() as u32)?;
+        let generated = generated::GeneratedProgram::with_tick_capacity(program, initial_ticks.entries.len() as u32, monitor)?;
         if std::env::var_os("MCHPRS_LLVM_DIAGNOSTICS").is_some() {
             eprintln!("LLVM program encoding_ms={:.3}", encoding_started.elapsed().as_secs_f64() * 1000.0);
         }

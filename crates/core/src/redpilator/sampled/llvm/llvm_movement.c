@@ -365,7 +365,7 @@ static void route_source(NEEngine *e, const uint32_t *reader, uint32_t source, u
  * Select the reader's current ports, seed direct links and traverse each wire root breadth-first to
  * attenuation 14, recording minimum source distances and clearing reusable search marks.
  */
-static uint32_t route_reader(NEEngine *e, uint32_t reader_id, uint32_t account) {
+static uint32_t route_reader_uncached(NEEngine *e, uint32_t reader_id, uint32_t account) {
     const uint32_t *reader = table(e, 38u) + reader_id * 3u;
     for (uint32_t i = 0; i < reader[2]; ++i)
         e->route_next[table(e, 39u)[reader[1] + i]] = 255u;
@@ -407,6 +407,35 @@ static uint32_t route_reader(NEEngine *e, uint32_t reader_id, uint32_t account) 
             e->route_distance[e->route_queue[j]] = 255u;
     }
     return NE_OK;
+}
+
+static uint32_t route_reader(NEEngine *e, uint32_t reader_id, uint32_t account) {
+#if defined(MCHPRS_EMBEDDED_PROGRAM) && defined(NE_STATIC_ROUTE_CACHE)
+    if (account && reader_id < table_words(e, 38u) / 3u) {
+        const uint32_t *cache = ne_static_route_cache;
+        const uint32_t *reader = table(e, 38u) + reader_id * 3u;
+        const uint32_t *row = cache + reader_id * 4u;
+        if (row[2] != NONE) {
+            const uint32_t *axes = cache + row[0];
+            uint32_t state = 0u;
+            for (uint32_t i = 0; i < row[1]; ++i)
+                state += e->token_digit[axes[i * 2u]] * axes[i * 2u + 1u];
+            uint32_t cost = cache[row[2] + state];
+            if (cost != NONE && e->tick_operations <= NE_MAX_TICK_OPERATIONS &&
+                cost <= NE_MAX_TICK_OPERATIONS - e->tick_operations) {
+                const uint32_t *links = table(e, 39u) + reader[1];
+                const uint8_t *values = (const uint8_t *)(cache + row[3]) + (size_t)state * reader[2];
+                for (uint32_t i = 0; i < reader[2]; ++i) {
+                    e->route_next[links[i]] = values[i];
+                }
+                e->tick_operations += cost;
+                e->work_count += cost;
+                return NE_OK;
+            }
+        }
+    }
+#endif
+    return route_reader_uncached(e, reader_id, account);
 }
 
 /**
@@ -811,24 +840,37 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
     for (uint32_t i = 0; i < affected[1]; ++i)
         e->updated[table(e, 15u)[affected[0] + i]] = 0u;
 #if defined(NE_STATIC_DIRECT_RANGES)
-    const uint32_t *row = ne_static_direct_programs + (size_t)(table(e, 18u)[token * 2u] + local) * 14u;
+    const uint32_t *row = ne_static_direct_programs + (size_t)(table(e, 18u)[token * 2u] + local) * 16u;
 #else
     const uint32_t *row = table(e, 19u) + (table(e, 18u)[token * 2u] + local) * 10u;
 #endif
     uint32_t flat_start = position != NONE ? row[8] : row[6];
     uint32_t flat_count = position != NONE ? row[9] : row[7];
     uint32_t flat = !e->error && flat_start != NONE && flat_count <= NE_MAX_TICK_OPERATIONS - e->tick_operations;
-    for (uint32_t i = 0; i < row[1] && flat; ++i) {
-        const uint32_t *r = movement_step(e, row[0] + i);
-        uint32_t before = e->groups[r[0]];
-        if (before >= r[4] || (position != NONE ? r[1] > r[4] - 1u - before : before < r[1]))
-            flat = 0u;
+    if (flat) {
+#if defined(NE_STATIC_DIRECT_RANGES)
+        if (row[14] != NONE && e->groups[row[14]] == (position == NONE ? row[15] : 0u)) {
+            e->groups[row[14]] = position == NONE ? 0u : row[15];
+        } else
+#endif
+        {
+            for (uint32_t i = 0; i < row[1]; ++i) {
+                const uint32_t *r = movement_step(e, row[0] + i);
+                uint32_t before = e->groups[r[0]];
+                if (before >= r[4] || (position != NONE ? r[1] > r[4] - 1u - before : before < r[1])) {
+                    flat = 0u;
+                    break;
+                }
+            }
+            if (flat) {
+                for (uint32_t i = 0; i < row[1]; ++i) {
+                    const uint32_t *r = movement_step(e, row[0] + i);
+                    e->groups[r[0]] = position != NONE ? e->groups[r[0]] + r[1] : e->groups[r[0]] - r[1];
+                }
+            }
+        }
     }
     if (flat) {
-        for (uint32_t i = 0; i < row[1]; ++i) {
-            const uint32_t *r = movement_step(e, row[0] + i);
-            e->groups[r[0]] = position != NONE ? e->groups[r[0]] + r[1] : e->groups[r[0]] - r[1];
-        }
         e->tick_operations += flat_count;
         e->work_count += flat_count;
 #if defined(NE_STATIC_WIRE_GRAPH)
@@ -921,6 +963,18 @@ static uint32_t set_token_pos(NEEngine *e, uint32_t token, uint32_t position) {
     uint64_t changed_bits = 0u;
 #endif
     for (uint32_t i = 0; i < count; ++i) {
+#if defined(NE_STATIC_MOVEMENT_SKIPS)
+        uint32_t skip = ((const uint8_t *)ne_static_movement_skips)[start + i];
+        if (skip) {
+            if (skip > count - i) skip = count - i;
+            if (skip <= NE_MAX_TICK_OPERATIONS - e->tick_operations) {
+                e->tick_operations += skip;
+                e->work_count += skip;
+                i += skip - 1u;
+                continue;
+            }
+        }
+#endif
         const uint32_t *r = table(e, 23u) + (start + i) * 5u;
         uint32_t notification = r[0], node = notification_component(notification);
         uint32_t deliver = (!(notification & PISTON_HEAD_NOTIFICATION) && e->switched[node]) || r[1];

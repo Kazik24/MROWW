@@ -1,4 +1,5 @@
 {
   "rust-analyzer.imports.granularity.group": "module",
-  "python.analysis.typeCheckingMode": "off"
+  "python.analysis.typeCheckingMode": "off",
+  "basedpyright.disableLanguageServices": true
 }
